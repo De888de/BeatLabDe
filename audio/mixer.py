@@ -6,7 +6,8 @@ from pydub import AudioSegment, effects
 
 from audio.layers import LAYER_KINDS, LAYER_NAMES, render_layer
 from audio.synth import (
-    SAMPLE_RATE, combine, generate_beat, generate_loop, mix_stems, render_stems,
+    SAMPLE_RATE, combine, generate_beat, generate_loop, generate_loop_repeats,
+    mix_stems, render_stems,
 )
 
 # Режимы микса: код -> (название кнопки, пояснение)
@@ -98,7 +99,14 @@ def render_recipe(track: dict, output_path: str):
     if kind == "loop":
         if track.get("seed") is None:
             return None
-        generate_loop(track["style"], int(track["bpm"]), output_path, int(track["seed"]), meta.get("bars"))
+        repeats = int(meta.get("repeats") or 1)
+        bars = meta.get("bars")
+        if repeats > 1:
+            generate_loop_repeats(
+                track["style"], int(track["bpm"]), output_path, int(track["seed"]), repeats, bars,
+            )
+        else:
+            generate_loop(track["style"], int(track["bpm"]), output_path, int(track["seed"]), bars)
         return output_path
     if kind == "mix":
         if "a" not in meta or "b" not in meta or "mode" not in meta:

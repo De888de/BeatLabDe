@@ -818,6 +818,54 @@ def _match_loop_boundary(seg: AudioSegment, fade_ms: int = 12) -> AudioSegment:
     )
 
 
+LOOP_REPEATS = (2, 3, 4, 5)
+LOOP_MAX_SEC = 120  # потолок длины результата (Telegram спокойно принимает, стыки остаются точными)
+
+
+def loop_unit_seconds(bpm: int, bars: int = None) -> float:
+    bars = bars if bars is not None else loop_bars_for_bpm(bpm)
+    return bars * 240 / bpm
+
+
+def loop_repeat_choices(bpm: int, bars: int = None, max_sec: float = LOOP_MAX_SEC):
+    """Доступные повторы 2..5, чтобы N * длина лупа не превышала max_sec.
+
+    Сначала пробуем стандартное число тактов; если даже 2x не влезает — берём 4 такта
+    (потом 2, 1), чтобы кнопки 2x/3x/4x/5x оставались, насколько возможно.
+    Возвращает (bars, [n, ...]).
+    """
+    preferred = int(bars) if bars is not None else loop_bars_for_bpm(bpm)
+    for candidate in (preferred, 4, 2, 1):
+        if candidate <= 0:
+            continue
+        unit = loop_unit_seconds(bpm, candidate)
+        if unit <= 0:
+            continue
+        choices = [n for n in LOOP_REPEATS if n * unit <= max_sec + 1e-9]
+        if choices:
+            return candidate, choices
+    return max(1, preferred), [2]
+
+
+def repeat_loop(seg: AudioSegment, repeats: int, fade_out_ms: int = FADE_OUT_MS) -> AudioSegment:
+    """Склеивает бесшовный луп repeats раз. Точная длина N * samples; фейд только в самом конце."""
+    n = int(repeats)
+    if n < 1:
+        raise ValueError("repeats должен быть >= 1")
+    seg = seg.set_frame_rate(SAMPLE_RATE).set_channels(1).set_sample_width(2)
+    unit_samples = len(seg.get_array_of_samples())
+    out = seg
+    for _ in range(n - 1):
+        out += seg
+    expected = unit_samples * n
+    out = _trim_to_samples(out, expected)
+    if fade_out_ms and len(out) > fade_out_ms:
+        fade = min(int(fade_out_ms), max(20, len(out) // 8))
+        # fade_out у pydub округляет к миллисекундам и может сдвинуть длину на несколько сэмплов
+        out = _trim_to_samples(out.fade_out(fade), expected)
+    return out.set_frame_rate(SAMPLE_RATE)
+
+
 def generate_loop(style: str, bpm: int, output_path: str, seed: int, bars: int = None):
     """Бесшовный луп того же бита (тот же seed): только секция main, целое число тактов,
     без intro/break и без fade in/out.
@@ -879,3 +927,21 @@ def generate_loop(style: str, bpm: int, output_path: str, seed: int, bars: int =
 generate_loop.last_seed = None
 generate_loop.last_bars = None
 generate_loop.last_ambient = None
+
+
+def generate_loop_repeats(style: str, bpm: int, output_path: str, seed: int,
+                         repeats: int, bars: int = None):
+    """Бесшовный луп, повторённый N раз. Возвращает (path, bars, repeats)."""
+    preferred = int(bars) if bars else None
+    bars, choices = loop_repeat_choices(bpm, preferred)
+    n = int(repeats)
+    if n not in choices:
+        raise ValueError(f"Недоступное число повторов: {n}")
+    import tempfile as _tmp
+    with _tmp.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        unit_path = os.path.join(tmp, "unit.wav")
+        generate_loop(style, bpm, unit_path, seed, bars)
+        unit = AudioSegment.from_wav(unit_path)
+    out = repeat_loop(unit, n)
+    out.export(output_path, format="wav").close()
+    return output_path, bars, n

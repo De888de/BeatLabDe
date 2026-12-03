@@ -255,6 +255,24 @@ async def find_track_by_seed(tg_id: int, kind: str, seed: int):
             row = await cur.fetchone()
     return _track_dict(row) if row else None
 
+
+async def find_loop_track(tg_id: int, seed: int, repeats: int):
+    """Луп пользователя с этим seed и числом повторов (чтобы не дублировать одну и ту же склейку)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT {_TRACK_COLS} FROM tracks WHERE user_id=? AND kind='loop' AND seed=? ORDER BY id DESC",
+            (tg_id, seed),
+        ) as cur:
+            rows = await cur.fetchall()
+    want = int(repeats)
+    for row in rows:
+        t = _track_dict(row)
+        if int((t["meta"] or {}).get("repeats") or 0) == want:
+            return t
+    return None
+
+
 async def delete_track(track_id: int, tg_id: int, remove_file: bool = True) -> bool:
     """Удаляет запись истории (только свою). Файл удаляется, если на него больше никто не ссылается."""
     track = await get_track(track_id, tg_id)

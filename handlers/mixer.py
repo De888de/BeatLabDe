@@ -2,7 +2,9 @@
 
 Лимиты: микс, новая дорожка и голос — платные действия пульта (одна бесплатная попытка навсегда,
 затем нужен Pass; админ — без ограничений). Каждое такое действие также считается генерацией
-(дневной лимит; админы и Pass — безлимит). Открытие трека из истории и луп бесплатны всегда. Все запросы фильтруются по владельцу трека.
+(дневной лимит; админы и Pass — безлимит). Открытие трека из истории и луп (выбор 2x-5x) бесплатны всегда.
+Кнопка «Пульт» под только что созданным битом открывает пульт этого бита (выбор дорожки),
+из главного меню — историю. Все запросы фильтруются по владельцу трека.
 callback_data использует id записей истории и укладывается в 64 байта.
 """
 import asyncio
@@ -22,17 +24,22 @@ from audio.layers import LAYER_BUTTONS, LAYER_KINDS, LAYER_NAMES
 from audio.mixer import (
     MIX_MODES, add_layers, layer_title, mix_beats, mix_title, new_layer, render_recipe,
 )
-from audio.synth import VALID_LENGTHS, loop_bars_for_bpm
+from audio.synth import (
+    VALID_LENGTHS, generate_loop_repeats, loop_bars_for_bpm,
+    loop_repeat_choices, loop_unit_seconds,
+)
+from audio.titles import generate_title, sanitize_filename
+from config import BPM_MAX, BPM_MIN, VALID_STYLES
 from audio.voice import MAX_VOICE_SEC, VoiceError, mix_voice
-from audio.titles import sanitize_filename
 from db import (
-    check_daily_limit, count_mixable, count_tracks, delete_track, get_or_create_user, get_track,
-    increment_daily_count, list_mixable, list_tracks, mixer_access, release_mixer_trial,
-    reserve_mixer_trial, save_track,
+    check_daily_limit, count_mixable, count_tracks, delete_track, find_loop_track,
+    find_track_by_seed, get_or_create_user, get_track, increment_daily_count,
+    list_mixable, list_tracks, mixer_access, release_mixer_trial, reserve_mixer_trial,
+    save_track,
 )
 from handlers.common import (
-    MIXER_LOCKED_TEXT, MIXER_STATUS, beat_caption, buy_pass_menu, main_menu,
-    notify_limit_reached, notify_mixer_locked, show_screen, track_file_path,
+    MIXER_LOCKED_TEXT, MIXER_STATUS, beat_caption, buy_pass_menu, format_seconds,
+    main_menu, notify_limit_reached, notify_mixer_locked, show_screen, track_file_path,
 )
 
 router = Router()
@@ -118,6 +125,27 @@ def can_regenerate(t: dict) -> bool:
     return False
 
 
+def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = None):
+    """Клавиатура под только что созданным битом. «Пульт» открывает дорожки этого бита."""
+    # callback_data до 64 байт: loop_hip-hop_200_30_2147483647_5 = 32 байта
+    rows = [
+        [
+            InlineKeyboardButton(text="🔁 Луп", callback_data=f"loop_{style}_{bpm}_{duration}_{seed}"),
+            InlineKeyboardButton(text="🎲 Ещё вариант", callback_data=f"more_{style}_{bpm}_{duration}"),
+        ],
+    ]
+    if track_id:
+        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{track_id}")])
+        pult = f"mx_lay_{track_id}"
+    else:
+        pult = "mx_l_0"
+    rows.append([
+        InlineKeyboardButton(text="🎚 Пульт", callback_data=pult),
+        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def track_menu(t: dict) -> InlineKeyboardMarkup:
     rows = []
     first = []
@@ -142,6 +170,38 @@ def track_menu(t: dict) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def beat_desk_menu(t: dict) -> InlineKeyboardMarkup:
+    """Пульт конкретного бита: выбор дорожки + микс / голос / история."""
+    rows = [[InlineKeyboardButton(text=LAYER_BUTTONS[k], callback_data=f"mx_y_{t['id']}_{k}")]
+            for k in LAYER_KINDS]
+    extra = []
+    if can_mix(t):
+        extra.append(InlineKeyboardButton(text="🎛 Миксовать", callback_data=f"mx_b_{t['id']}_0"))
+    if can_voice(t):
+        extra.append(InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{t['id']}"))
+    if extra:
+        rows.append(extra)
+    rows.append([
+        InlineKeyboardButton(text="📋 История", callback_data="mx_l_0"),
+        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_beat_desk(callback: CallbackQuery, track: dict, header: str = None):
+    status = MIXER_STATUS[await mixer_access(callback.from_user.id)]
+    dur = f"{track['duration']} с" if track.get("duration") else ""
+    text = (
+        f"🎚 **Пульт** · {track['title']}\n{status}\n\n"
+        f"➕ **Новая дорожка**\nВыбери, что добавить поверх бита "
+        f"(в той же тональности и BPM). Считается как обычная генерация.\n"
+        f"{track['style']} · {track['bpm']} BPM" + (f" · {dur}" if dur else "")
+    )
+    if header:
+        text = f"{header}\n\n{text}"
+    await show_screen(callback, text, beat_desk_menu(track))
 
 
 def result_menu_for(track_id: int, can_add_layer: bool) -> InlineKeyboardMarkup:
@@ -172,7 +232,11 @@ def _caption_for(t: dict) -> str:
     meta = t["meta"]
     if kind == "loop":
         bars = meta.get("bars") or loop_bars_for_bpm(int(t["bpm"]))
-        return beat_caption(t["title"], t["style"], t["bpm"], bars=bars)
+        repeats = meta.get("repeats")
+        return beat_caption(
+            t["title"], t["style"], t["bpm"],
+            bars=bars, repeats=repeats, duration=t.get("duration"),
+        )
     if kind == "mix":
         mode = meta.get("mode")
         note = f"🎛 Микс: {MIX_MODES[mode][0]}" if mode in MIX_MODES else "🎛 Микс"
@@ -347,6 +411,126 @@ async def mixer_open(callback: CallbackQuery):
         await callback.message.answer(f"❌ Не удалось открыть трек: {str(e)}", reply_markup=main_menu())
 
 
+# --- 🔁 Луп (бесплатно): выбор числа повторов ---
+
+def _parse_loop_callback(data: str):
+    """loop_<style>_<bpm>_<duration>_<seed> или ..._<n> (n = 2..5). style: techno|hip-hop|house."""
+    parts = data.split("_")
+    if len(parts) not in (5, 6) or parts[0] != "loop":
+        return None
+    style, bpm_s, dur_s, seed_s = parts[1], parts[2], parts[3], parts[4]
+    if style not in VALID_STYLES:
+        return None
+    try:
+        bpm, duration, seed = int(bpm_s), int(dur_s), int(seed_s)
+    except ValueError:
+        return None
+    if not (BPM_MIN <= bpm <= BPM_MAX) or duration not in VALID_LENGTHS:
+        return None
+    if len(parts) == 5:
+        return "pick", style, bpm, duration, seed, None
+    if not parts[5].isdigit():
+        return None
+    n = int(parts[5])
+    return "run", style, bpm, duration, seed, n
+
+
+def loop_pick_menu(style: str, bpm: int, duration: int, seed: int) -> tuple:
+    """Текст и клавиатура выбора 2x..5x. Кнопки, которые не влезают в 2 минуты, скрываются."""
+    bars, choices = loop_repeat_choices(bpm)
+    unit = loop_unit_seconds(bpm, bars)
+    rows = []
+    row = []
+    for n in choices:
+        label = f"{n}× ({format_seconds(unit * n)})"
+        row.append(InlineKeyboardButton(
+            text=label, callback_data=f"loop_{style}_{bpm}_{duration}_{seed}_{n}",
+        ))
+    rows.append(row)
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="loopx")])
+    text = (
+        f"🔁 **Луп**\nСколько раз повторить бесшовный луп?\n"
+        f"{_bars_ru_local(bars)} · {format_seconds(unit)} каждый. Фейд только в самом конце."
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows), bars, choices
+
+
+def _bars_ru_local(n: int) -> str:
+    from handlers.common import _bars_ru
+    return _bars_ru(n)
+
+
+@router.callback_query(F.data == "loopx")
+async def loop_cancel(callback: CallbackQuery):
+    if callback.message.text:
+        await callback.message.edit_text("🔁 Луп отменён.")
+    else:
+        await callback.message.answer("🔁 Луп отменён.")
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("loop_"))
+async def loop_entry(callback: CallbackQuery):
+    parsed = _parse_loop_callback(callback.data)
+    if not parsed:
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    action, style, bpm, duration, seed, n = parsed
+    if action == "pick":
+        text, markup, _bars, choices = loop_pick_menu(style, bpm, duration, seed)
+        if not choices:
+            await callback.answer("Для этого BPM луп слишком длинный", show_alert=True)
+            return
+        await show_screen(callback, text, markup)
+        await callback.answer()
+        return
+    await _send_loop_repeats(callback, style, bpm, duration, seed, n)
+
+
+async def _send_loop_repeats(callback: CallbackQuery, style, bpm, duration, seed, repeats: int):
+    """Собирает луп × N, шлёт аудио. Бесплатно, не расходует попытку пульта и дневной лимит."""
+    bars, choices = loop_repeat_choices(bpm)
+    if repeats not in choices:
+        await callback.answer("Столько повторов для этого BPM нельзя (лимит 2 мин)", show_alert=True)
+        return
+    uid = callback.from_user.id
+    await get_or_create_user(uid, callback.from_user.username)
+    title = generate_title(style, random.Random(seed))
+    loop_title = f"{title} (Loop ×{repeats})"
+    total_sec = bars * repeats * 240 / bpm
+    dur_int = int(round(total_sec))
+    await show_screen(callback, f"🔁 Собираю луп **×{repeats}** ({format_seconds(total_sec)})...")
+    await callback.answer()
+    try:
+        tag = f"loop_{style}_{bpm}_{bars}bars_x{repeats}_{seed}"
+        final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
+        await _render_to_ogg(
+            lambda wav: generate_loop_repeats(style, bpm, wav, seed, repeats, bars)[0],
+            loop_title, final_path, seed=seed,
+        )
+        if not await find_loop_track(uid, seed, repeats):
+            await save_track(
+                uid, style, bpm, final_path,
+                title=loop_title, seed=seed, duration=dur_int, kind="loop",
+                meta={"bars": bars, "repeats": repeats},
+            )
+        beat = await find_track_by_seed(uid, "beat", seed)
+        track_id = beat["id"] if beat else None
+        await callback.message.answer_audio(
+            audio=FSInputFile(final_path),
+            title=loop_title,
+            duration=dur_int,
+            performer=ARTIST,
+            caption=beat_caption(loop_title, style, bpm, bars=bars, repeats=repeats),
+            parse_mode="Markdown",
+            reply_markup=result_menu(style, bpm, duration, seed, track_id),
+        )
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка лупа: {str(e)}", reply_markup=main_menu())
+
+
+
+
 # --- Микс ---
 
 @router.callback_query(F.data.startswith("mx_b_"))
@@ -476,22 +660,13 @@ async def mixer_run_mix(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("mx_lay_"))
 async def mixer_pick_layer(callback: CallbackQuery):
+    """Пульт бита: выбор дорожки (просмотр бесплатный; добавление проверяется при запуске)."""
     ids = _parse_ids(callback.data, "mx_lay_", 1)
     track = await get_track(ids[0], callback.from_user.id) if ids else None
     if not track or not can_layer(track):
         await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
         return
-    if await _gate_paid(callback) is None:
-        return
-    rows = [[InlineKeyboardButton(text=LAYER_BUTTONS[k], callback_data=f"mx_y_{track['id']}_{k}")]
-            for k in LAYER_KINDS]
-    rows.append([InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0")])
-    await show_screen(
-        callback,
-        f"➕ **Новая дорожка**\n**{track['title']}**\nВыбери, что добавить "
-        "(в той же тональности и BPM). Считается как обычная генерация.",
-        InlineKeyboardMarkup(inline_keyboard=rows),
-    )
+    await show_beat_desk(callback, track)
     await callback.answer()
 
 

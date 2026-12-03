@@ -20,7 +20,9 @@ from audio.convert import wav_to_ogg  # noqa: E402
 from audio.layers import LAYER_KINDS, render_layer  # noqa: E402
 from audio.mixer import MIX_MODES, add_layers, mix_beats, new_layer, render_recipe  # noqa: E402
 from audio.synth import (  # noqa: E402
-    duck_to_kicks, generate_beat, render_stems,
+    SAMPLE_RATE, duck_to_kicks, generate_beat, generate_loop, generate_loop_repeats,
+    loop_bars_for_bpm, loop_length_samples, loop_repeat_choices, loop_unit_seconds,
+    repeat_loop, render_stems,
 )
 from audio.voice import (  # noqa: E402
     VoiceError, duck_envelope, load_voice, mix_voice, plan_total_sec, process_voice,
@@ -524,6 +526,13 @@ async def test_handlers(tmp):
         check(cb.message.log[-1][0] == "audio" and os.path.exists(f"tracks/{U}_Тихая ночь_1001.ogg"),
               "missing file regenerated from seed")
 
+        # «Пульт» под готовым битом ведёт на пульт этого бита, из меню — в историю
+        rm = mx.result_menu("house", 124, 8, 1001, track_id=a_id)
+        check(f"mx_lay_{a_id}" in all_callback_data(rm) and "mx_l_0" not in all_callback_data(rm),
+              "result_menu Пульт opens layer desk of this beat")
+        rm0 = mx.result_menu("house", 124, 8, 1001)
+        check("mx_l_0" in all_callback_data(rm0), "result_menu without track_id falls back to history")
+
         # микс: выбор второго, режима
         cb = await run(mx.mixer_pick_second, f"mx_b_{a_id}_0", U, audio_message=True)
         datas = all_callback_data(cb.message.log[-1][2])
@@ -557,7 +566,6 @@ async def test_handlers(tmp):
             (mx.mixer_pick_second, f"mx_b_{a_id}_0", "Миксовать"),
             (mx.mixer_pick_mode, f"mx_m_{a_id}_{b_id}", "режим микса"),
             (mx.mixer_run_mix, f"mx_r_{a_id}_{b_id}_x", "запуск микса"),
-            (mx.mixer_pick_layer, f"mx_lay_{a_id}", "Новая дорожка"),
             (mx.mixer_run_layer, f"mx_y_{a_id}_pad", "запуск дорожки"),
             (mx.mixer_voice_start, f"mx_v_{a_id}", "Голос"),
         ):
@@ -567,6 +575,15 @@ async def test_handlers(tmp):
             datas = all_callback_data(markup) if markup else []
             check(locked_msg in text and "buy_pass" in datas and not [e for e in cb.message.log if e[0] == "audio"],
                   f"trial used blocks {label} with Pass prompt")
+        # Пульт под битом / выбор дорожки открывается и у заблокированного, со статусом и кнопкой истории
+        cb = await run(mx.mixer_pick_layer, f"mx_lay_{a_id}", U, audio_message=True)
+        text, markup = cb.message.log[-1][1], cb.message.log[-1][2]
+        datas = all_callback_data(markup)
+        check("Новая дорожка" in text and "🔒 Нужен Pass" in text
+              and {f"mx_y_{a_id}_{k}" for k in LAYER_KINDS} <= set(datas)
+              and f"mx_b_{a_id}_0" in datas and f"mx_v_{a_id}" in datas and "mx_l_0" in datas
+              and not [e for e in cb.message.log if e[0] == "audio"],
+              "pult/layer desk opens for this beat when locked (status + mix/voice/history)")
         check(await db.count_tracks(U) == before + 1, "blocked actions do not create tracks")
         cb = await run(mx.mixer_open, f"mx_o_{a_id}", U)
         check(cb.message.log[-1][0] == "audio", "opening history stays free after trial is used")
@@ -633,7 +650,9 @@ async def test_handlers(tmp):
         check(layer_row["kind"] == "layer" and layer_row["title"].endswith(" + Пэд"), "layer saved: title '<title> + Пэд'",
               layer_row["title"])
         cb = await run(mx.mixer_pick_layer, f"mx_lay_{layer_row['id']}", U, audio_message=True)
-        check(len(all_callback_data(cb.message.log[-1][2])) == len(LAYER_KINDS) + 1, "layer picker has all kinds")
+        datas = all_callback_data(cb.message.log[-1][2])
+        check({f"mx_y_{layer_row['id']}_{k}" for k in LAYER_KINDS} <= set(datas) and "mx_l_0" in datas,
+              "layer picker has all kinds plus history")
         cb = await run(mx.mixer_run_layer, f"mx_y_{layer_row['id']}_arp", U)
         stacked = (await db.list_tracks(U, 1, 0))[0]
         check(stacked["title"].endswith(" + Пэд + Арп") and len(stacked["meta"]["layers"]) == 2
@@ -867,6 +886,178 @@ async def test_voice_handlers(tmp):
         os.chdir(cwd)
 
 
+def test_loop_repeats_audio(tmp):
+    print("\n== Луп × N: длина и стыки ==")
+    # доступные повторы и потолок 2 мин
+    bars, choices = loop_repeat_choices(128)
+    check(bars == loop_bars_for_bpm(128) and choices == [2, 3, 4, 5],
+          "128 BPM offers 2..5 repeats", f"bars={bars} {choices}")
+    # 8 тактов @ 80 BPM = 24 с, 5× = 120 с — ещё влезает
+    bars, choices = loop_repeat_choices(80, bars=8, max_sec=120)
+    check(choices == [2, 3, 4, 5], "8 bars @ 80 BPM ×5 = 120 s still allowed")
+    # 8 тактов @ 80 BPM = 24 с, потолок 50 с — только 2×
+    bars, choices = loop_repeat_choices(80, bars=8, max_sec=50)
+    check(bars == 8 and choices == [2], "options shrink when N×unit exceeds cap", f"{bars} {choices}")
+    # даже 2× 8 тактов не влезает — переходим на 4 такта
+    bars, choices = loop_repeat_choices(60, bars=8, max_sec=50)
+    # 8 bars @ 60 = 32 с, 2×=64 > 50 -> fallback 4 bars = 16 с, 2×=32, 3×=48, 4×=64>50
+    check(bars == 4 and choices == [2, 3], "fallback to 4-bar loop when 8-bar 2× exceeds cap", f"{bars} {choices}")
+
+    unit_path = os.path.join(tmp, "unit.wav")
+    path, bars = generate_loop("house", 124, unit_path, seed=4242)
+    unit = AudioSegment.from_wav(unit_path)
+    n_samples = loop_length_samples(124, bars)
+    check(abs(int(unit.frame_count()) - n_samples) <= 1, "unit loop exact sample length")
+
+    for n in (2, 3, 5):
+        out = os.path.join(tmp, f"rep{n}.wav")
+        generate_loop_repeats("house", 124, out, seed=4242, repeats=n, bars=bars)
+        seg = AudioSegment.from_wav(out)
+        expect_frames = n_samples * n
+        expect_sec = bars * n * 240 / 124
+        len_ok = abs(int(seg.frame_count()) - expect_frames) <= 1
+        peak = seg.max / seg.max_possible_amplitude
+        check(len_ok and 0.3 < peak < 1.0,
+              f"loop ×{n} exact length {expect_sec:.3f}s",
+              f"frames {int(seg.frame_count())}/{expect_frames} peak {peak:.2f}")
+        # первые N-1 копий побитно совпадают с единицей (фейд только в конце)
+        u = np.array(unit.get_array_of_samples(), dtype=np.int16)
+        x = np.array(seg.get_array_of_samples(), dtype=np.int16)
+        copies_ok = all(np.array_equal(x[i * len(u):(i + 1) * len(u)], u) for i in range(n - 1))
+        # последний кусок совпадает, кроме зоны фейда
+        last = x[(n - 1) * len(u): n * len(u)]
+        fade_samples = int(round(0.6 * SAMPLE_RATE))  # FADE_OUT_MS по умолчанию 600
+        head = len(u) - fade_samples - 100
+        last_ok = head > 1000 and np.array_equal(last[:head], u[:head])
+        check(copies_ok, f"loop ×{n}: first {n-1} copies identical to unit")
+        check(last_ok, f"loop ×{n}: last copy matches unit before fade-out")
+        # стыки бесшовные: скачок на границе как у единичного лупа
+        typ = float(np.percentile(np.abs(np.diff(u.astype(np.float64))), 95))
+        peak_v = float(np.max(np.abs(u)) + 1)
+        seams_ok = True
+        max_jump = 0
+        for i in range(1, n):
+            jump = abs(int(x[i * len(u)]) - int(x[i * len(u) - 1]))
+            max_jump = max(max_jump, jump)
+            if jump > max(0.12 * peak_v, typ * 10, 2000):
+                seams_ok = False
+        check(seams_ok, f"loop ×{n} seamless joins", f"max jump {max_jump:.0f}")
+
+    # один и тот же seed+N — один и тот же файл
+    a, b = os.path.join(tmp, "r3a.wav"), os.path.join(tmp, "r3b.wav")
+    generate_loop_repeats("techno", 128, a, seed=7, repeats=3)
+    generate_loop_repeats("techno", 128, b, seed=7, repeats=3)
+    check(corr(AudioSegment.from_wav(a), AudioSegment.from_wav(b)) > 0.9999, "same seed+N loop is reproducible")
+    # рецепт с repeats восстанавливает ту же длину
+    from audio.mixer import render_recipe
+    rec = os.path.join(tmp, "recipe_loop.wav")
+    bars = loop_bars_for_bpm(128)
+    render_recipe(
+        dict(kind="loop", style="techno", bpm=128, seed=7, duration=int(round(bars * 3 * 240 / 128)),
+             meta={"bars": bars, "repeats": 3}),
+        rec,
+    )
+    check(abs(int(AudioSegment.from_wav(rec).frame_count()) - loop_length_samples(128, bars) * 3) <= 1,
+          "render_recipe restores loop ×N length")
+
+
+async def test_loop_handlers(tmp):
+    print("\n== Луп × N: обработчики (выбор, сборка, бесплатность) ==")
+    from handlers import mixer as mx
+    from handlers.common import beat_caption
+
+    cwd = os.getcwd()
+    work = os.path.join(tmp, "work_loop")
+    os.makedirs(work)
+    os.chdir(work)
+    try:
+        db.DB_PATH = os.path.join(work, "loop.db")
+        await db.init_db()
+        U = 501
+        await db.get_or_create_user(U)
+        os.makedirs("tracks", exist_ok=True)
+        path = "tracks/beat.ogg"
+        wav = os.path.join(work, "t.wav")
+        generate_beat("house", 124, wav, 8, 4242)
+        wav_to_ogg(wav, path, "Тихая ночь", seed=4242)
+        beat_id = await db.save_track(U, "house", 124, path, title="Тихая ночь", seed=4242, duration=8, kind="beat")
+
+        # кнопка лупа в меню трека открывает выбор повторов
+        cb = await run(mx.mixer_open, f"mx_o_{beat_id}", U)
+        datas = all_callback_data(cb.message.log[-1][2])
+        check("loop_house_124_8_4242" in datas, "opened beat has 🔁 Луп with picker callback")
+
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242", U, audio_message=True)
+        kind, text, markup = cb.message.log[-1]
+        datas = all_callback_data(markup)
+        bars, choices = loop_repeat_choices(124)
+        expect = {f"loop_house_124_8_4242_{n}" for n in choices} | {"loopx"}
+        check(kind in ("answer", "edit") and "Луп" in text and expect <= set(datas),
+              "loop picker shows 2×..5× and back", f"{datas}")
+        longest = max(len(d.encode()) for d in datas)
+        check(longest <= 64, "loop picker callback_data <= 64 bytes", f"max {longest}")
+
+        # отмена
+        cb = await run(mx.loop_cancel, "loopx", U)
+        check("отменён" in cb.message.log[-1][1], "loop cancel message")
+
+        # недоступный N
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242_9", U)
+        check(cb.alerts, "invalid repeat count rejected")
+
+        before = await db.count_tracks(U)
+        rem_before = (await db.check_daily_limit(U))[1]
+        access_before = await db.mixer_access(U)
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242_3", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        cap = audio[0][1]["caption"] if audio else ""
+        title = audio[0][1]["title"] if audio else ""
+        check(len(audio) == 1 and title.endswith("(Loop ×3)") and " × 3" in cap
+              and "сек" in cap and "Δ Delta Lab" in cap,
+              "loop ×3 delivered: title '(Loop ×N)', caption bars×N + seconds, authorship",
+              f"title={title!r}")
+        total = bars * 3 * 240 / 124
+        check(abs((audio[0][1]["duration"] or 0) - round(total)) <= 1, "telegram duration is total seconds")
+        row = (await db.list_tracks(U, 1, 0))[0]
+        check(row["kind"] == "loop" and row["meta"].get("repeats") == 3 and row["meta"].get("bars") == bars
+              and await db.count_tracks(U) == before + 1, "loop ×3 saved to history as kind=loop")
+        check((await db.check_daily_limit(U))[1] == rem_before and await db.mixer_access(U) == access_before,
+              "loop stays free: daily limit and mixer trial untouched")
+        # повтор той же склейки не дублирует запись
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242_3", U, audio_message=True)
+        check(await db.count_tracks(U) == before + 1, "same seed+repeats not duplicated in history")
+        # другой N — новая запись
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242_2", U, audio_message=True)
+        check(await db.count_tracks(U) == before + 2, "different N is a separate history row")
+
+        # после израсходованной попытки луп всё ещё бесплатен
+        await db.reserve_mixer_trial(U)
+        check(await db.mixer_access(U) == "locked", "trial reserved before free loop")
+        rem = (await db.check_daily_limit(U))[1]
+        cb = await run(mx.loop_entry, "loop_house_124_8_4242_4", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        check(len(audio) == 1 and audio[0][1]["title"].endswith("(Loop ×4)")
+              and await db.mixer_access(U) == "locked"
+              and (await db.check_daily_limit(U))[1] == rem,
+              "loop remains free after mixer trial is used")
+
+        # открыть луп из истории (файл удалили) — пересборка по рецепту
+        loop_row = [t for t in await db.list_tracks(U, 10, 0) if t["kind"] == "loop" and t["meta"].get("repeats") == 3][0]
+        os.remove(loop_row["file_path"])
+        cb = await run(mx.mixer_open, f"mx_o_{loop_row['id']}", U)
+        check(cb.message.log[-1][0] == "audio" and os.path.exists(loop_row["file_path"])
+              and " × 3" in cb.message.log[-1][1]["caption"],
+              "loop ×N regenerated from recipe after missing file")
+
+        # hip-hop в callback (дефис) и лимит 64 байт на запуск
+        cbdata = "loop_hip-hop_200_30_2147483647_5"
+        check(len(cbdata.encode()) <= 64 and mx._parse_loop_callback(cbdata)[0] == "run",
+              "hip-hop loop ×5 callback parses and fits 64 bytes", f"{len(cbdata.encode())} bytes")
+    finally:
+        os.chdir(cwd)
+
+
+
 def main():
     global failed
     with tempfile.TemporaryDirectory() as tmp:
@@ -876,6 +1067,8 @@ def main():
         asyncio.run(test_mixer_access(tmp))
         asyncio.run(test_db_listing(tmp))
         asyncio.run(test_handlers(tmp))
+        test_loop_repeats_audio(tmp)
+        asyncio.run(test_loop_handlers(tmp))
         test_voice_audio(tmp)
         asyncio.run(test_voice_handlers(tmp))
     clipped = [p for p in _pre_peaks if p >= 32767]

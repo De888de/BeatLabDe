@@ -49,11 +49,21 @@ def authorship_lines() -> str:
     )
 
 
-def beat_caption(title: str, style: str, bpm: int, duration: int = None, bars: int = None, note: str = None) -> str:
-    if bars is not None:
+def format_seconds(sec: float) -> str:
+    if abs(sec - round(sec)) < 0.05:
+        return f"{int(round(sec))} сек"
+    return f"{sec:.1f} сек".replace(".", ",")
+
+
+def beat_caption(title: str, style: str, bpm: int, duration: int = None, bars: int = None,
+                 note: str = None, repeats: int = None) -> str:
+    if bars is not None and repeats:
+        total = bars * repeats * 240 / bpm
+        info = f"{style} | {bpm} BPM | {_bars_ru(bars)} × {repeats} | {format_seconds(total)}"
+    elif bars is not None:
         info = f"{style} | {bpm} BPM | {_bars_ru(bars)}"
     elif duration is not None:
-        info = f"{style} | {bpm} BPM | {duration} сек"
+        info = f"{style} | {bpm} BPM | {format_seconds(duration)}"
     else:
         info = f"{style} | {bpm} BPM"
     text = f"🎵 **{title}**\n{info}\n"

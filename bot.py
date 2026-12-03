@@ -13,16 +13,16 @@ from aiogram.types import (
 from config import BOT_TOKEN, VALID_STYLES, BPM_MIN, BPM_MAX
 from db import (
     init_db, get_or_create_user, check_daily_limit,
-    increment_daily_count, save_track, find_track_by_seed
+    increment_daily_count, save_track,
 )
-from audio.synth import generate_beat, generate_loop, VALID_LENGTHS
+from audio.synth import generate_beat, VALID_LENGTHS
 from audio.convert import wav_to_ogg, ARTIST
 from audio.titles import generate_title, sanitize_filename
 from handlers.payment import setup_payments
 from handlers.common import (
     main_menu, beat_caption, notify_limit_reached,
 )
-from handlers.mixer import router as mixer_router
+from handlers.mixer import result_menu, router as mixer_router
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
@@ -66,22 +66,6 @@ def length_menu(style: str, bpm: int):
     ]
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"style_{style}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = None):
-    # callback_data до 64 байт: loop_hip-hop_200_30_2147483647 = 30 байт
-    rows = [
-        [
-            InlineKeyboardButton(text="🔁 Луп", callback_data=f"loop_{style}_{bpm}_{duration}_{seed}"),
-            InlineKeyboardButton(text="🎲 Ещё вариант", callback_data=f"more_{style}_{bpm}_{duration}"),
-        ],
-    ]
-    if track_id:
-        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{track_id}")])
-    rows.append([
-        InlineKeyboardButton(text="🎚 Пульт", callback_data="mx_l_0"),
-        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
-    ])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 # --- Команды ---
 
@@ -241,57 +225,6 @@ async def more_variant(callback: CallbackQuery):
     # Новый вариант с тем же стилем/BPM/длиной — считается обычной генерацией
     await deliver_beat(callback, style, bpm, duration)
 
-
-@dp.callback_query(F.data.startswith("loop_"))
-async def send_loop(callback: CallbackQuery):
-    """Луп уже готового бита (тот же seed). Дневной лимит не расходуется."""
-    parts = callback.data.split("_")
-    style = parts[1]
-    bpm = int(parts[2])
-    duration = int(parts[3])
-    seed = int(parts[4])
-
-    if style not in VALID_STYLES or not (BPM_MIN <= bpm <= BPM_MAX) or duration not in VALID_LENGTHS:
-        await callback.answer("Некорректные параметры", show_alert=True)
-        return
-
-    tg_id = callback.from_user.id
-    title = generate_title(style, random.Random(seed))
-    loop_title = f"{title} (Loop)"
-    safe_title = sanitize_filename(title)
-    await callback.answer("🔁 Собираю луп...")
-
-    try:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
-            wav_path = os.path.join(tmpdir, "loop.wav")
-            ogg_path = os.path.join(tmpdir, "loop.ogg")
-
-            _path, bars = await asyncio.to_thread(generate_loop, style, bpm, wav_path, seed)
-            await asyncio.to_thread(wav_to_ogg, wav_path, ogg_path, loop_title, seed=seed)
-
-            os.makedirs("tracks", exist_ok=True)
-            final_path = f"tracks/{tg_id}_{safe_title}_loop_{style}_{bpm}_{bars}bars_{seed}.ogg"
-            shutil.copy(ogg_path, final_path)
-            # Луп бесплатный: increment_daily_count не вызываем. В историю пульта кладём один раз на seed.
-            loop_sec = int(round(bars * 240 / bpm))
-            if not await find_track_by_seed(tg_id, "loop", seed):
-                await save_track(
-                    tg_id, style, bpm, final_path,
-                    title=loop_title, seed=seed, duration=loop_sec, kind="loop", meta={"bars": bars},
-                )
-
-            audio = FSInputFile(final_path)
-            await callback.message.answer_audio(
-                audio=audio,
-                title=loop_title,
-                duration=loop_sec,
-                performer=ARTIST,
-                caption=beat_caption(loop_title, style, bpm, bars=bars),
-                parse_mode="Markdown",
-                reply_markup=result_menu(style, bpm, duration, seed),
-            )
-    except Exception as e:
-        await callback.message.answer(f"❌ Ошибка лупа: {str(e)}", reply_markup=main_menu())
 
 async def main():
     await init_db()
