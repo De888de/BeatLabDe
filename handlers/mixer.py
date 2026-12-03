@@ -1,0 +1,683 @@
+"""🎚 Пульт: история битов, луп, микс двух битов, новая дорожка, удаление.
+
+Лимиты: микс, новая дорожка и голос считаются генерацией (дневной лимит, админы и Pass — безлимит);
+открытие трека из истории и луп бесплатны. Все запросы фильтруются по владельцу трека.
+callback_data использует id записей истории и укладывается в 64 байта.
+"""
+import asyncio
+import math
+import os
+import random
+import tempfile
+import time
+
+from aiogram import F, Router
+from aiogram.types import (
+    CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+)
+
+from audio.convert import ARTIST, wav_to_ogg
+from audio.layers import LAYER_BUTTONS, LAYER_KINDS, LAYER_NAMES
+from audio.mixer import (
+    MIX_MODES, add_layers, layer_title, mix_beats, mix_title, new_layer, render_recipe,
+)
+from audio.synth import VALID_LENGTHS, loop_bars_for_bpm
+from audio.voice import MAX_VOICE_SEC, VoiceError, mix_voice
+from audio.titles import sanitize_filename
+from db import (
+    check_daily_limit, count_mixable, count_tracks, delete_track, get_or_create_user, get_track,
+    increment_daily_count, list_mixable, list_tracks, save_track,
+)
+from handlers.common import (
+    beat_caption, buy_pass_menu, main_menu, notify_limit_reached, show_screen, track_file_path,
+)
+
+router = Router()
+
+PAGE_SIZE = 5
+KIND_ICON = {"beat": "🥁", "loop": "🔁", "mix": "🎛", "layer": "➕", "voice": "🎤"}
+
+# Ожидание голосовой записи: user_id -> (id трека, время истечения). В памяти: при перезапуске бота сбрасывается.
+VOICE_TTL = 600
+VOICE_PENDING = {}
+VOICE_MAX_FILE = 20 * 1024 * 1024
+AUDIO_EXTS = {".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".webm"}
+
+
+# --- Разметка ---
+
+def track_label(t: dict, max_len: int = 58) -> str:
+    """'<иконка> <название> · стиль · BPM · сек' (кнопка списка)."""
+    tail = f" · {t['style']} · {t['bpm']} BPM"
+    if t.get("duration"):
+        tail += f" · {t['duration']} с"
+    head = f"{KIND_ICON.get(t['kind'], '🥁')} "
+    room = max(8, max_len - len(head) - len(tail))
+    title = t["title"] if len(t["title"]) <= room else t["title"][:room - 1].rstrip() + "…"
+    return head + title + tail
+
+
+def _nav_row(prefix: str, page: int, pages: int):
+    row = []
+    if page > 0:
+        row.append(InlineKeyboardButton(text="⬅️", callback_data=f"{prefix}{page - 1}"))
+    row.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data=f"{prefix}{page}"))
+    if page < pages - 1:
+        row.append(InlineKeyboardButton(text="➡️", callback_data=f"{prefix}{page + 1}"))
+    return row
+
+
+def can_loop(t: dict) -> bool:
+    return (
+        t["kind"] == "beat" and t.get("seed") is not None
+        and t.get("duration") in VALID_LENGTHS
+    )
+
+
+def can_mix(t: dict) -> bool:
+    return t["kind"] == "beat" and t.get("seed") is not None and bool(t.get("duration"))
+
+
+def can_layer(t: dict) -> bool:
+    if t["kind"] == "beat":
+        return t.get("seed") is not None and bool(t.get("duration"))
+    if t["kind"] == "layer":
+        return bool(t["meta"].get("base")) and bool(t["meta"].get("layers"))
+    return False
+
+
+def can_voice(t: dict) -> bool:
+    """Голос накладывается на бит или бит с дорожками (их можно пересобрать нужной длины по seed)."""
+    return can_layer(t)
+
+
+def voice_base(t: dict) -> dict:
+    """Рецепт основы для голоса: {style,bpm,duration,seed[,layers]}."""
+    if t["kind"] == "layer":
+        base = dict(t["meta"]["base"])
+        base["layers"] = list(t["meta"]["layers"])
+        base["style"], base["bpm"] = t["style"], t["bpm"]
+        return base
+    return {"style": t["style"], "bpm": t["bpm"], "duration": t["duration"], "seed": t["seed"]}
+
+
+def can_regenerate(t: dict) -> bool:
+    kind = t["kind"]
+    meta = t["meta"]
+    if kind == "beat":
+        return t.get("seed") is not None and bool(t.get("duration"))
+    if kind == "loop":
+        return t.get("seed") is not None
+    if kind == "mix":
+        return all(k in meta for k in ("a", "b", "mode"))
+    if kind == "layer":
+        return bool(meta.get("base")) and bool(meta.get("layers"))
+    return False
+
+
+def track_menu(t: dict) -> InlineKeyboardMarkup:
+    rows = []
+    first = []
+    if can_loop(t):
+        first.append(InlineKeyboardButton(
+            text="🔁 Луп",
+            callback_data=f"loop_{t['style']}_{t['bpm']}_{t['duration']}_{t['seed']}",
+        ))
+    if can_mix(t):
+        first.append(InlineKeyboardButton(text="🎛 Миксовать", callback_data=f"mx_b_{t['id']}_0"))
+    if first:
+        rows.append(first)
+    second = []
+    if can_layer(t):
+        second.append(InlineKeyboardButton(text="➕ Новая дорожка", callback_data=f"mx_lay_{t['id']}"))
+    second.append(InlineKeyboardButton(text="🗑 Удалить", callback_data=f"mx_del_{t['id']}"))
+    rows.append(second)
+    if can_voice(t):
+        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{t['id']}")])
+    rows.append([
+        InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0"),
+        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def result_menu_for(track_id: int, can_add_layer: bool) -> InlineKeyboardMarkup:
+    rows = []
+    if can_add_layer:
+        rows.append([
+            InlineKeyboardButton(text="➕ Ещё дорожка", callback_data=f"mx_lay_{track_id}"),
+            InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{track_id}"),
+        ])
+    rows.append([
+        InlineKeyboardButton(text="🎚 Пульт", callback_data="mx_l_0"),
+        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _voice_note(meta: dict) -> str:
+    note = "🎤 Голос поверх бита"
+    if meta.get("extended"):
+        note += " · бит продлён под голос"
+    if meta.get("trimmed"):
+        note += " · запись обрезана"
+    return note
+
+
+def _caption_for(t: dict) -> str:
+    kind = t["kind"]
+    meta = t["meta"]
+    if kind == "loop":
+        bars = meta.get("bars") or loop_bars_for_bpm(int(t["bpm"]))
+        return beat_caption(t["title"], t["style"], t["bpm"], bars=bars)
+    if kind == "mix":
+        mode = meta.get("mode")
+        note = f"🎛 Микс: {MIX_MODES[mode][0]}" if mode in MIX_MODES else "🎛 Микс"
+        return beat_caption(t["title"], t["style"], t["bpm"], duration=t.get("duration"), note=note)
+    if kind == "voice":
+        return beat_caption(t["title"], t["style"], t["bpm"], duration=t.get("duration"), note=_voice_note(meta))
+    if kind == "layer":
+        names = ", ".join(LAYER_NAMES.get(l["kind"], l["kind"]) for l in meta.get("layers", []))
+        note = f"➕ Дорожки: {names}" if names else None
+        return beat_caption(t["title"], t["style"], t["bpm"], duration=t.get("duration"), note=note)
+    return beat_caption(t["title"], t["style"], t["bpm"], duration=t.get("duration"))
+
+
+# --- Файлы ---
+
+async def ensure_track_file(t: dict):
+    """Путь к OGG из истории; если файла нет — пересобирает по seed/рецепту. None, если нельзя."""
+    path = t.get("file_path")
+    if path and os.path.isfile(path):
+        return path
+    if not can_regenerate(t):
+        return None
+    path = path or track_file_path(t["user_id"], sanitize_filename(t["title"]), f"restored_{t['id']}")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        wav = os.path.join(tmp, "restore.wav")
+        result = await asyncio.to_thread(render_recipe, t, wav)
+        if not result:
+            return None
+        await asyncio.to_thread(wav_to_ogg, wav, path, t["title"], seed=t.get("seed"))
+    return path
+
+
+async def _render_to_ogg(render_fn, title: str, dest_path: str, seed=None):
+    """Рендерит WAV в потоке, конвертирует в OGG с тегами авторства в dest_path."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        wav = os.path.join(tmp, "out.wav")
+        await asyncio.to_thread(render_fn, wav)
+        await asyncio.to_thread(wav_to_ogg, wav, dest_path, title, seed=seed)
+
+
+async def _check_generation_allowed(callback: CallbackQuery):
+    """Лимит для платных операций (микс, новая дорожка). Возвращает remaining или None, если нельзя."""
+    tg_id = callback.from_user.id
+    await get_or_create_user(tg_id, callback.from_user.username)
+    can_gen, remaining = await check_daily_limit(tg_id)
+    if not can_gen:
+        await notify_limit_reached(callback)
+        return None
+    return remaining
+
+
+async def _last_track_notice(callback: CallbackQuery, remaining: int):
+    if remaining != -1 and remaining <= 1:
+        await callback.message.answer(
+            "Это был последний трек на сегодня.\nКупите Pass для безлимита:",
+            reply_markup=buy_pass_menu(),
+        )
+
+
+def _parse_ids(data: str, prefix: str, count: int):
+    try:
+        parts = data[len(prefix):].split("_")
+        if len(parts) != count:
+            return None
+        return [int(x) for x in parts]
+    except ValueError:
+        return None
+
+
+# --- Список (история) ---
+
+async def show_history(callback: CallbackQuery, page: int = 0, header: str = None):
+    uid = callback.from_user.id
+    total = await count_tracks(uid)
+    pages = max(1, math.ceil(total / PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    if total == 0:
+        text = "🎚 **Пульт**\nИстория пуста. Создай первый бит — он появится здесь."
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🎛 Создать бит", callback_data="choose_style")],
+            [InlineKeyboardButton(text="⬅️ Меню", callback_data="main_menu")],
+        ])
+    else:
+        tracks = await list_tracks(uid, PAGE_SIZE, page * PAGE_SIZE)
+        text = (
+            "🎚 **Пульт**\n"
+            f"История битов: {total}. Выбери трек — луп, микс, новая дорожка.\n"
+            f"Страница {page + 1} из {pages}"
+        )
+        rows = [[InlineKeyboardButton(text=track_label(t), callback_data=f"mx_o_{t['id']}")] for t in tracks]
+        if pages > 1:
+            rows.append(_nav_row("mx_l_", page, pages))
+        rows.append([InlineKeyboardButton(text="⬅️ Меню", callback_data="main_menu")])
+        markup = InlineKeyboardMarkup(inline_keyboard=rows)
+    if header:
+        text = f"{header}\n\n{text}"
+    await show_screen(callback, text, markup)
+
+
+@router.callback_query(F.data.startswith("mx_l_"))
+async def mixer_list(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_l_", 1)
+    if not ids:
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    await show_history(callback, ids[0])
+    await callback.answer()
+
+
+# --- Открыть трек ---
+
+@router.callback_query(F.data.startswith("mx_o_"))
+async def mixer_open(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_o_", 1)
+    track = await get_track(ids[0], callback.from_user.id) if ids else None
+    if not track:
+        await callback.answer("Трек не найден", show_alert=True)
+        return
+    await callback.answer("Открываю...")
+    try:
+        path = await ensure_track_file(track)
+        if not path:
+            await callback.message.answer(
+                "⚠️ Файл этого трека удалён, а пересобрать его нельзя (трек создан в старой версии бота).\n"
+                "Его можно убрать из истории.",
+                reply_markup=track_menu(track),
+            )
+            return
+        await callback.message.answer_audio(
+            audio=FSInputFile(path),
+            title=track["title"],
+            duration=track.get("duration"),
+            performer=ARTIST,
+            caption=_caption_for(track),
+            parse_mode="Markdown",
+            reply_markup=track_menu(track),
+        )
+    except Exception as e:
+        await callback.message.answer(f"❌ Не удалось открыть трек: {str(e)}", reply_markup=main_menu())
+
+
+# --- Микс ---
+
+@router.callback_query(F.data.startswith("mx_b_"))
+async def mixer_pick_second(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_b_", 2)
+    if not ids:
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    a_id, page = ids
+    uid = callback.from_user.id
+    a = await get_track(a_id, uid)
+    if not a or not can_mix(a):
+        await callback.answer("Этот трек нельзя миксовать", show_alert=True)
+        return
+    total = await count_mixable(uid, a_id)
+    back = [InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0")]
+    if total == 0:
+        await show_screen(
+            callback,
+            f"🎛 **Микс**: {a['title']}\nДля микса нужен ещё хотя бы один бит в истории.",
+            InlineKeyboardMarkup(inline_keyboard=[back]),
+        )
+        await callback.answer()
+        return
+    pages = max(1, math.ceil(total / PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    items = await list_mixable(uid, a_id, PAGE_SIZE, page * PAGE_SIZE)
+    rows = [[InlineKeyboardButton(text=track_label(t), callback_data=f"mx_m_{a_id}_{t['id']}")] for t in items]
+    if pages > 1:
+        rows.append(_nav_row(f"mx_b_{a_id}_", page, pages))
+    rows.append(back)
+    await show_screen(
+        callback,
+        f"🎛 **Микс**\nA: **{a['title']}**\nВыбери второй бит (B):",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mx_m_"))
+async def mixer_pick_mode(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_m_", 2)
+    if not ids:
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    a_id, b_id = ids
+    uid = callback.from_user.id
+    a = await get_track(a_id, uid)
+    b = await get_track(b_id, uid)
+    if not a or not b or not can_mix(a) or not can_mix(b) or a_id == b_id:
+        await callback.answer("Эти треки нельзя смешать", show_alert=True)
+        return
+    lines = "\n".join(f"• {MIX_MODES[m][0]} — {MIX_MODES[m][1]}" for m in ("d", "x", "o"))
+    rows = [[InlineKeyboardButton(text=MIX_MODES[m][0], callback_data=f"mx_r_{a_id}_{b_id}_{m}")]
+            for m in ("d", "x", "o")]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"mx_b_{a_id}_0")])
+    await show_screen(
+        callback,
+        f"🎛 **Микс**\nA: **{a['title']}**\nB: **{b['title']}**\n\n{lines}\n\n"
+        "B пересобирается в BPM и длине A. Микс считается как обычная генерация.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mx_r_"))
+async def mixer_run_mix(callback: CallbackQuery):
+    raw = callback.data[len("mx_r_"):].split("_")
+    if len(raw) != 3 or raw[2] not in MIX_MODES or not raw[0].isdigit() or not raw[1].isdigit():
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    a_id, b_id, mode = int(raw[0]), int(raw[1]), raw[2]
+    uid = callback.from_user.id
+    a = await get_track(a_id, uid)
+    b = await get_track(b_id, uid)
+    if not a or not b or not can_mix(a) or not can_mix(b) or a_id == b_id:
+        await callback.answer("Эти треки нельзя смешать", show_alert=True)
+        return
+
+    remaining = await _check_generation_allowed(callback)
+    if remaining is None:
+        return
+
+    title = mix_title(a["title"], b["title"])
+    await show_screen(
+        callback,
+        f"🎛 Микширую **{title}**\n{MIX_MODES[mode][0]} @ **{a['bpm']} BPM** ({a['duration']} сек)...",
+    )
+    await callback.answer()
+
+    pa = {"style": a["style"], "bpm": a["bpm"], "duration": a["duration"], "seed": a["seed"], "title": a["title"]}
+    pb = {"style": b["style"], "bpm": b["bpm"], "duration": b["duration"], "seed": b["seed"], "title": b["title"]}
+    try:
+        tag = f"mix_{a['style']}_{a['bpm']}_{a['duration']}s_{random.randrange(16**6):06x}"
+        final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
+        await _render_to_ogg(lambda wav: mix_beats(pa, pb, mode, wav), title, final_path)
+        track_id = await save_track(
+            uid, a["style"], a["bpm"], final_path,
+            title=title, seed=None, duration=a["duration"], kind="mix", parent_id=a_id,
+            meta={"mode": mode, "a": pa, "b": pb},
+        )
+        await increment_daily_count(uid)
+        await callback.message.answer_audio(
+            audio=FSInputFile(final_path),
+            title=title,
+            duration=a["duration"],
+            performer=ARTIST,
+            caption=beat_caption(
+                title, a["style"], a["bpm"], duration=a["duration"], note=f"🎛 Микс: {MIX_MODES[mode][0]}"
+            ),
+            parse_mode="Markdown",
+            reply_markup=result_menu_for(track_id, can_add_layer=False),
+        )
+        await _last_track_notice(callback, remaining)
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка микса: {str(e)}", reply_markup=main_menu())
+
+
+# --- Новая дорожка ---
+
+@router.callback_query(F.data.startswith("mx_lay_"))
+async def mixer_pick_layer(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_lay_", 1)
+    track = await get_track(ids[0], callback.from_user.id) if ids else None
+    if not track or not can_layer(track):
+        await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
+        return
+    rows = [[InlineKeyboardButton(text=LAYER_BUTTONS[k], callback_data=f"mx_y_{track['id']}_{k}")]
+            for k in LAYER_KINDS]
+    rows.append([InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0")])
+    await show_screen(
+        callback,
+        f"➕ **Новая дорожка**\n**{track['title']}**\nВыбери, что добавить "
+        "(в той же тональности и BPM). Считается как обычная генерация.",
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mx_y_"))
+async def mixer_run_layer(callback: CallbackQuery):
+    raw = callback.data[len("mx_y_"):].split("_")
+    if len(raw) != 2 or not raw[0].isdigit() or raw[1] not in LAYER_KINDS:
+        await callback.answer("Некорректные параметры", show_alert=True)
+        return
+    track_id, kind = int(raw[0]), raw[1]
+    uid = callback.from_user.id
+    track = await get_track(track_id, uid)
+    if not track or not can_layer(track):
+        await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
+        return
+
+    remaining = await _check_generation_allowed(callback)
+    if remaining is None:
+        return
+
+    if track["kind"] == "layer":
+        base = dict(track["meta"]["base"])
+        layers = list(track["meta"]["layers"])
+    else:
+        base = {
+            "style": track["style"], "bpm": track["bpm"], "duration": track["duration"],
+            "seed": track["seed"], "title": track["title"],
+        }
+        layers = []
+    layers.append(new_layer(kind))
+    title = layer_title(base["title"], [l["kind"] for l in layers])
+
+    await show_screen(
+        callback,
+        f"➕ Добавляю дорожку **{LAYER_NAMES[kind]}**\n{title}\n{base['style']} @ **{base['bpm']} BPM**...",
+    )
+    await callback.answer()
+
+    try:
+        tag = f"layer_{base['style']}_{base['bpm']}_{base['duration']}s_{random.randrange(16**6):06x}"
+        final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
+        await _render_to_ogg(lambda wav: add_layers(base, layers, wav), title, final_path, seed=base["seed"])
+        new_id = await save_track(
+            uid, base["style"], base["bpm"], final_path,
+            title=title, seed=base["seed"], duration=base["duration"], kind="layer", parent_id=track_id,
+            meta={"base": base, "layers": layers},
+        )
+        await increment_daily_count(uid)
+        names = ", ".join(LAYER_NAMES[l["kind"]] for l in layers)
+        await callback.message.answer_audio(
+            audio=FSInputFile(final_path),
+            title=title,
+            duration=base["duration"],
+            performer=ARTIST,
+            caption=beat_caption(
+                title, base["style"], base["bpm"], duration=base["duration"], note=f"➕ Дорожки: {names}"
+            ),
+            parse_mode="Markdown",
+            reply_markup=result_menu_for(new_id, can_add_layer=True),
+        )
+        await _last_track_notice(callback, remaining)
+    except Exception as e:
+        await callback.message.answer(f"❌ Ошибка дорожки: {str(e)}", reply_markup=main_menu())
+
+
+# --- 🎤 Голос ---
+
+def _pending_user(message: Message) -> bool:
+    """Фильтр: пользователь нажал «🎤 Голос» и ждёт приёма записи (не просрочено)."""
+    if not message.from_user:
+        return False
+    item = VOICE_PENDING.get(message.from_user.id)
+    if not item:
+        return False
+    if item[1] < time.time():
+        VOICE_PENDING.pop(message.from_user.id, None)
+        return False
+    return bool(message.voice or message.audio or message.document)
+
+
+def _voice_cancel_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="mx_vc")]])
+
+
+@router.callback_query(F.data.startswith("mx_v_"))
+async def mixer_voice_start(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_v_", 1)
+    uid = callback.from_user.id
+    track = await get_track(ids[0], uid) if ids else None
+    if not track or not can_voice(track):
+        await callback.answer("На этот трек нельзя записать голос", show_alert=True)
+        return
+    # лимит проверяем заранее, чтобы пользователь не записывал зря; списывается после результата
+    if await _check_generation_allowed(callback) is None:
+        return
+    VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
+    await callback.message.answer(
+        f"🎤 **Голос поверх бита**\n{track['title']} · {track['style']} · {track['bpm']} BPM\n\n"
+        f"Запиши в этом чате голосовое сообщение (или пришли аудиофайл) до {MAX_VOICE_SEC} сек.\n"
+        "Голос начнётся с первого такта, бит чуть притихнет под ним. "
+        "Если запись длиннее бита, бит продлится на длину записи + 1 такт.\n"
+        "Считается как обычная генерация. Ждать буду 10 минут.",
+        reply_markup=_voice_cancel_menu(),
+        parse_mode="Markdown",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "mx_vc")
+async def mixer_voice_cancel(callback: CallbackQuery):
+    VOICE_PENDING.pop(callback.from_user.id, None)
+    await show_history(callback, 0, header="❌ Запись голоса отменена.")
+    await callback.answer()
+
+
+@router.message(_pending_user)
+async def mixer_voice_receive(message: Message):
+    uid = message.from_user.id
+    track_id = VOICE_PENDING[uid][0]
+    track = await get_track(track_id, uid)
+    if not track or not can_voice(track):
+        VOICE_PENDING.pop(uid, None)
+        await message.answer("Трек не найден — возможно, он удалён.", reply_markup=main_menu())
+        return
+
+    item = message.voice or message.audio or message.document
+    name = getattr(item, "file_name", None) or ""
+    ext = os.path.splitext(name)[1].lower()
+    mime = getattr(item, "mime_type", None) or ""
+    if message.document and not (mime.startswith("audio/") or ext in AUDIO_EXTS):
+        await message.answer("Нужна аудиозапись: голосовое сообщение или файл mp3/wav/ogg/m4a.",
+                             reply_markup=_voice_cancel_menu())
+        return
+    if (getattr(item, "file_size", None) or 0) > VOICE_MAX_FILE:
+        await message.answer("Файл слишком большой (максимум 20 МБ). Пришли покороче.",
+                             reply_markup=_voice_cancel_menu())
+        return
+    if (getattr(item, "duration", None) or 0) > MAX_VOICE_SEC:
+        await message.answer(f"Запись длиннее {MAX_VOICE_SEC} сек. Пришли покороче.",
+                             reply_markup=_voice_cancel_menu())
+        return
+
+    # лимит ещё раз (мог закончиться, пока шла запись)
+    await get_or_create_user(uid, message.from_user.username)
+    can_gen, remaining = await check_daily_limit(uid)
+    if not can_gen:
+        VOICE_PENDING.pop(uid, None)
+        await message.answer(
+            "⛔ Дневной лимит исчерпан (3 трека).\nКупите **Beat Lab De Pass** за 250 ⭐:",
+            reply_markup=buy_pass_menu(), parse_mode="Markdown",
+        )
+        return
+
+    VOICE_PENDING.pop(uid, None)       # дальше повторные файлы игнорируются, пока идёт сведение
+    status = await message.answer("🎚 Свожу голос с битом...")
+    title = f"{track['title']} + Голос"
+    try:
+        base = voice_base(track)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            src = os.path.join(tmp, "voice" + (ext if ext in AUDIO_EXTS else ".ogg"))
+            # Windows: качаем в память и пишем файл сами, чтобы он был закрыт до чтения ffmpeg
+            buf = await message.bot.download(item)
+            with open(src, "wb") as f:
+                f.write(buf.getvalue())
+            info = {}
+
+            def render(wav):
+                info.update(mix_voice(base, src, wav))
+
+            tag = f"voice_{track['style']}_{track['bpm']}_{random.randrange(16**6):06x}"
+            final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
+            await _render_to_ogg(render, title, final_path)
+        meta = {
+            "base_id": track["id"], "voice_ms": info["voice_ms"],
+            "extended": info["extended"], "trimmed": info["trimmed"],
+        }
+        new_id = await save_track(
+            uid, track["style"], track["bpm"], final_path,
+            title=title, seed=None, duration=info["total_sec"], kind="voice", parent_id=track["id"], meta=meta,
+        )
+        await increment_daily_count(uid)
+        await message.answer_audio(
+            audio=FSInputFile(final_path),
+            title=title,
+            duration=info["total_sec"],
+            performer=ARTIST,
+            caption=beat_caption(
+                title, track["style"], track["bpm"], duration=info["total_sec"], note=_voice_note(meta)
+            ),
+            parse_mode="Markdown",
+            reply_markup=result_menu_for(new_id, can_add_layer=False),
+        )
+        if remaining != -1 and remaining <= 1:
+            await message.answer(
+                "Это был последний трек на сегодня.\nКупите Pass для безлимита:",
+                reply_markup=buy_pass_menu(),
+            )
+    except VoiceError as e:
+        # запись не подошла — лимит не списываем, ждём другую
+        VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
+        await message.answer(f"⚠️ {e}", reply_markup=_voice_cancel_menu())
+    except Exception as e:
+        await message.answer(f"❌ Ошибка сведения голоса: {str(e)}", reply_markup=main_menu())
+
+
+# --- Удаление ---
+
+@router.callback_query(F.data.startswith("mx_del_"))
+async def mixer_confirm_delete(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_del_", 1)
+    track = await get_track(ids[0], callback.from_user.id) if ids else None
+    if not track:
+        await callback.answer("Трек не найден", show_alert=True)
+        return
+    await show_screen(
+        callback,
+        f"🗑 Удалить **{track['title']}** из истории?\nФайл трека тоже удалится.",
+        InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"mx_dy_{track['id']}"),
+            InlineKeyboardButton(text="↩️ Отмена", callback_data="mx_l_0"),
+        ]]),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mx_dy_"))
+async def mixer_delete(callback: CallbackQuery):
+    ids = _parse_ids(callback.data, "mx_dy_", 1)
+    if not ids or not await delete_track(ids[0], callback.from_user.id):
+        await callback.answer("Трек не найден", show_alert=True)
+        return
+    await show_history(callback, 0, header="🗑 Удалено.")
+    await callback.answer()

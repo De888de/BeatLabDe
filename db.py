@@ -1,8 +1,28 @@
+import json
+import os
 import aiosqlite
 from datetime import date, datetime, timedelta
-from config import FREE_DAILY_LIMIT, PASS_DURATION_DAYS
+from config import FREE_DAILY_LIMIT, PASS_DURATION_DAYS, ADMIN_IDS
 
 DB_PATH = "beat_lab_de.db"
+
+# Колонки истории, добавленные позже (для пульта). Старые базы дополняются через ALTER TABLE.
+TRACK_EXTRA_COLUMNS = {
+    "title": "TEXT",
+    "seed": "INTEGER",
+    "duration": "INTEGER",
+    "kind": "TEXT",       # beat / loop / mix / layer
+    "parent_id": "INTEGER",
+    "meta": "TEXT",       # JSON-рецепт (для микса/дорожек/лупа)
+}
+
+async def _migrate_tracks(db):
+    """Безопасная миграция: добавляет недостающие колонки, существующие данные не трогает."""
+    async with db.execute("PRAGMA table_info(tracks)") as cur:
+        existing = {row[1] for row in await cur.fetchall()}
+    for name, col_type in TRACK_EXTRA_COLUMNS.items():
+        if name not in existing:
+            await db.execute(f"ALTER TABLE tracks ADD COLUMN {name} {col_type}")
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -22,9 +42,17 @@ async def init_db():
                 style TEXT,
                 bpm INTEGER,
                 file_path TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                title TEXT,
+                seed INTEGER,
+                duration INTEGER,
+                kind TEXT,
+                parent_id INTEGER,
+                meta TEXT
             )
         """)
+        await _migrate_tracks(db)
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_tracks_user ON tracks (user_id, id)")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS daily_counts (
                 user_id INTEGER,
@@ -44,6 +72,8 @@ async def get_or_create_user(tg_id: int, username: str = None):
         await db.commit()
 
 async def check_daily_limit(tg_id: int):
+    if tg_id in ADMIN_IDS:
+        return True, -1
     today = date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
         async with db.execute(
@@ -82,13 +112,112 @@ async def increment_daily_count(tg_id: int):
         )
         await db.commit()
 
-async def save_track(tg_id: int, style: str, bpm: int, file_path: str):
+async def save_track(tg_id: int, style: str, bpm: int, file_path: str, title: str = None,
+                     seed: int = None, duration: int = None, kind: str = "beat",
+                     parent_id: int = None, meta=None):
+    """Сохраняет трек в историю и возвращает его id."""
+    if meta is not None and not isinstance(meta, str):
+        meta = json.dumps(meta, ensure_ascii=False)
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO tracks (user_id, style, bpm, file_path) VALUES (?, ?, ?, ?)",
-            (tg_id, style, bpm, file_path)
+        cur = await db.execute(
+            "INSERT INTO tracks (user_id, style, bpm, file_path, title, seed, duration, kind, parent_id, meta) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (tg_id, style, bpm, file_path, title, seed, duration, kind, parent_id, meta)
         )
         await db.commit()
+        return cur.lastrowid
+
+def _track_dict(row) -> dict:
+    d = dict(row)
+    d["kind"] = d.get("kind") or "beat"
+    d["title"] = d.get("title") or f"Трек #{d['id']}"
+    meta = d.get("meta")
+    if isinstance(meta, str) and meta:
+        try:
+            d["meta"] = json.loads(meta)
+        except ValueError:
+            d["meta"] = {}
+    else:
+        d["meta"] = {}
+    return d
+
+_TRACK_COLS = ("id, user_id, style, bpm, file_path, created_at, title, seed, duration, kind, parent_id, meta")
+
+async def get_track(track_id: int, tg_id: int):
+    """Трек по id — только если он принадлежит этому пользователю."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT {_TRACK_COLS} FROM tracks WHERE id=? AND user_id=?", (track_id, tg_id)
+        ) as cur:
+            row = await cur.fetchone()
+    return _track_dict(row) if row else None
+
+async def count_tracks(tg_id: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT COUNT(*) FROM tracks WHERE user_id=?", (tg_id,)) as cur:
+            return (await cur.fetchone())[0]
+
+async def list_tracks(tg_id: int, limit: int = 5, offset: int = 0):
+    """История пользователя, новые сверху."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT {_TRACK_COLS} FROM tracks WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (tg_id, limit, offset)
+        ) as cur:
+            rows = await cur.fetchall()
+    return [_track_dict(r) for r in rows]
+
+_MIXABLE = "user_id=? AND id<>? AND seed IS NOT NULL AND (kind IS NULL OR kind='beat') AND duration IS NOT NULL"
+
+async def count_mixable(tg_id: int, exclude_id: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(f"SELECT COUNT(*) FROM tracks WHERE {_MIXABLE}", (tg_id, exclude_id)) as cur:
+            return (await cur.fetchone())[0]
+
+async def list_mixable(tg_id: int, exclude_id: int, limit: int = 5, offset: int = 0):
+    """Биты (с seed), которые можно подмешать к выбранному."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT {_TRACK_COLS} FROM tracks WHERE {_MIXABLE} ORDER BY id DESC LIMIT ? OFFSET ?",
+            (tg_id, exclude_id, limit, offset)
+        ) as cur:
+            rows = await cur.fetchall()
+    return [_track_dict(r) for r in rows]
+
+async def find_track_by_seed(tg_id: int, kind: str, seed: int):
+    """Последняя запись пользователя заданного вида с этим seed (например, уже сохранённый луп)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            f"SELECT {_TRACK_COLS} FROM tracks WHERE user_id=? AND kind=? AND seed=? ORDER BY id DESC LIMIT 1",
+            (tg_id, kind, seed)
+        ) as cur:
+            row = await cur.fetchone()
+    return _track_dict(row) if row else None
+
+async def delete_track(track_id: int, tg_id: int, remove_file: bool = True) -> bool:
+    """Удаляет запись истории (только свою). Файл удаляется, если на него больше никто не ссылается."""
+    track = await get_track(track_id, tg_id)
+    if not track:
+        return False
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM tracks WHERE id=? AND user_id=?", (track_id, tg_id))
+        await db.commit()
+        still_used = False
+        if track.get("file_path"):
+            async with db.execute(
+                "SELECT COUNT(*) FROM tracks WHERE file_path=?", (track["file_path"],)
+            ) as cur:
+                still_used = (await cur.fetchone())[0] > 0
+    if remove_file and track.get("file_path") and not still_used:
+        try:
+            os.remove(track["file_path"])
+        except OSError:
+            pass
+    return True
 
 async def activate_subscription(tg_id: int):
     until = (datetime.now() + timedelta(days=PASS_DURATION_DAYS)).isoformat()
