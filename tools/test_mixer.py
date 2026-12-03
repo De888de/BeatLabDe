@@ -27,6 +27,9 @@ from audio.synth import (  # noqa: E402
 from audio.voice import (  # noqa: E402
     VoiceError, duck_envelope, load_voice, mix_voice, plan_total_sec, process_voice,
 )
+from audio.voice_fx import (  # noqa: E402
+    FX_CODES, VOICE_FX, apply_voice_effect, voice_title,
+)
 
 failed = 0
 
@@ -371,6 +374,31 @@ def band_power(seg, freq, width=6.0):
     return float(spec[(freqs > freq - width) & (freqs < freq + width)].sum()) + 1e-9
 
 
+def spectral_centroid(seg):
+    x = arr(seg)
+    if len(x) < 32:
+        return 0.0
+    x = x * np.hanning(len(x))
+    spec = np.abs(np.fft.rfft(x))
+    freqs = np.fft.rfftfreq(len(x), 1 / seg.frame_rate)
+    return float(np.sum(freqs * spec) / (np.sum(spec) + 1e-12))
+
+
+def estimate_f0(seg, lo=50, hi=600):
+    x = arr(seg)
+    x = x - x.mean()
+    if len(x) < 256:
+        return 0.0
+    c = np.correlate(x, x, mode="full")[len(x) - 1:]
+    minlag, maxlag = int(seg.frame_rate / hi), int(seg.frame_rate / lo)
+    maxlag = min(maxlag, len(c) - 1)
+    if maxlag <= minlag + 2:
+        return 0.0
+    peak = minlag + int(np.argmax(c[minlag:maxlag]))
+    return float(seg.frame_rate / max(peak, 1))
+
+
+
 def test_voice_audio(tmp):
     print("\n== Голос: обработка и сведение ==")
     from pydub.generators import Sine
@@ -469,6 +497,40 @@ def test_voice_audio(tmp):
     out = os.path.join(tmp, "vm_layers.wav")
     mix_voice(layered, ogg, out)
     audio_ok(AudioSegment.from_wav(out), 8000, "voice over beat with layers")
+
+    # --- эффекты голоса ---
+    dry = synth_voice(3.5, f0=170)
+    dry_path = os.path.join(tmp, "fx_dry.wav")
+    dry.export(dry_path, format="wav")
+    c_dry, f_dry = spectral_centroid(dry), estimate_f0(dry)
+    check(140 < f_dry < 220, "synth voice has a measurable f0 near 170 Hz", f"{f_dry:.1f} Hz")
+
+    baby = apply_voice_effect(dry, "b")
+    demon = apply_voice_effect(dry, "d")
+    robot = apply_voice_effect(dry, "r")
+    c_b, f_b = spectral_centroid(baby), estimate_f0(baby)
+    c_d, f_d = spectral_centroid(demon), estimate_f0(demon)
+    check(f_b > f_dry * 1.25 and c_b > c_dry * 1.1,
+          "baby pitch and centroid go up", f"f0 {f_dry:.1f}->{f_b:.1f}  c {c_dry:.0f}->{c_b:.0f}")
+    check(f_d < f_dry * 0.85,
+          "demon f0 goes down", f"f0 {f_dry:.1f}->{f_d:.1f}")
+    # робот медленнее ~0.8x (длина ≈ 1.25 от сухой, допуск на фейды)
+    ratio = len(robot) / max(len(dry), 1)
+    check(1.10 < ratio < 1.45, "robot is slowed ~0.8x (longer)", f"len ratio {ratio:.2f}")
+
+    for code, name in (("n", "dry"), ("r", "robot"), ("b", "baby"), ("d", "demon")):
+        out = os.path.join(tmp, f"vm_{code}.wav")
+        info = mix_voice(base, dry_path, out, effect=code)
+        seg = AudioSegment.from_wav(out)
+        expect = plan_total_sec(info["voice_ms"], 8, 90) * 1000
+        if audio_ok(seg, expect, f"voice mix effect {name} exact length"):
+            check(info.get("effect") == code and 0.3 < (seg.max / seg.max_possible_amplitude) < 1.0,
+                  f"voice mix effect {name} metadata and no clip", f"peak {seg.max}")
+    check(voice_title("Ночь", "r") == "Ночь + Голос (Робот)"
+          and voice_title("Ночь", "b") == "Ночь + Голос (Бейбивойс)"
+          and voice_title("Ночь", "d") == "Ночь + Голос (Добрыня)"
+          and voice_title("Ночь", "n") == "Ночь + Голос",
+          "voice titles include the effect suffix")
 
 
 async def test_handlers(tmp):
@@ -808,55 +870,100 @@ async def test_voice_handlers(tmp):
               and await db.mixer_access(U) == "trial",
               "silent recording rejected, pending kept, no generation or trial spent")
 
-        # успешный приём голосового
+        # успешный приём — выбор эффекта, попытка ещё не списана
         before = await db.count_tracks(U)
         m = FakeVoiceMessage(U, voice_wav, voice=voice_item)
         await mx.mixer_voice_receive(m)
-        audio = [e for e in m.log if e[0] == "audio"]
+        kind, text, markup = m.log[-1]
+        datas = all_callback_data(markup)
+        check(kind == "answer" and "эффект" in text
+              and {f"mx_ef_{c}" for c in FX_CODES} <= set(datas) and "mx_vc" in datas
+              and not [e for e in m.log if e[0] == "audio"],
+              "receive shows effect picker, no mix yet")
+        check(U not in mx.VOICE_PENDING and mx._session_live(U)
+              and os.path.isfile(mx.VOICE_SESSION[U]["path"])
+              and await db.mixer_access(U) == "trial"
+              and (await db.check_daily_limit(U))[1] == remaining_before,
+              "session keeps the file; trial and daily limit not spent yet")
+        check(max(len(d.encode()) for d in datas) <= 64, "effect picker callback_data <= 64 bytes")
+
+        # применение «Без эффекта»
+        cb = await run(mx.mixer_voice_effect, "mx_ef_n", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
         check(len(audio) == 1 and audio[0][1]["title"] == "Тихая ночь + Голос"
               and "Δ Delta Lab" in audio[0][1]["caption"] and audio[0][1]["performer"] == "Лаборатория Δ Delta Lab",
-              "voice result delivered: title '<title> + Голос', authorship", audio[0][1]["title"] if audio else str(m.log))
+              "voice result delivered: title '<title> + Голос', authorship",
+              audio[0][1]["title"] if audio else str(cb.message.log))
         row = (await db.list_tracks(U, 1, 0))[0]
         check(await db.count_tracks(U) == before + 1 and row["kind"] == "voice" and row["parent_id"] == beat_id
-              and os.path.isfile(row["file_path"]) and row["meta"]["base_id"] == beat_id, "voice saved to history (kind='voice')")
-        check((await db.check_daily_limit(U))[1] == remaining_before - 1, "voice counts as one generation")
-        check(await db.mixer_access(U) == "locked", "successful voice consumes the free trial")
-        check(U not in mx.VOICE_PENDING and not mx._pending_user(FakeVoiceMessage(U, voice_wav, voice=voice_item)),
-              "pending cleared after success")
-        # повторный голос без Pass блокируется
+              and os.path.isfile(row["file_path"]) and row["meta"].get("effect") == "n",
+              "voice saved to history (kind='voice', effect=n)")
+        check((await db.check_daily_limit(U))[1] == remaining_before - 1, "first mix counts as one generation")
+        check(await db.mixer_access(U) == "locked", "successful first mix consumes the free trial")
+        check("mx_ee" in all_callback_data(audio[0][2]) and {"mx_l_0", "main_menu"} <= set(all_callback_data(audio[0][2])),
+              "result menu has 🔄 Другой эффект + Пульт / Меню")
+
+        # пересведение другим эффектом бесплатно
+        rem_after = (await db.check_daily_limit(U))[1]
+        count_after = await db.count_tracks(U)
+        cb = await run(mx.mixer_voice_reeffect, "mx_ee", U, audio_message=True)
+        check("эффект" in cb.message.log[-1][1] and "mx_ef_r" in all_callback_data(cb.message.log[-1][2]),
+              "🔄 Другой эффект shows the picker again")
+        cb = await run(mx.mixer_voice_effect, "mx_ef_r", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        check(len(audio) == 1 and audio[0][1]["title"] == "Тихая ночь + Голос (Робот)"
+              and "Робот" in audio[0][1]["caption"],
+              "re-effect robot: title '<title> + Голос (Робот)'")
+        check(await db.count_tracks(U) == count_after + 1
+              and (await db.check_daily_limit(U))[1] == rem_after
+              and await db.mixer_access(U) == "locked",
+              "re-mixing the same recording is free (no trial/daily charge)")
+        cb = await run(mx.mixer_voice_effect, "mx_ef_d", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        check(len(audio) == 1 and "Добрыня" in audio[0][1]["title"]
+              and (await db.check_daily_limit(U))[1] == rem_after,
+              "demon re-effect also free")
+
+        # неизвестный эффект
+        cb = await run(mx.mixer_voice_effect, "mx_ef_z", U)
+        check(cb.alerts, "unknown effect rejected")
+
+        # повторный голос (новая запись) без Pass блокируется
         mx.VOICE_PENDING[U] = (beat_id, time.time() + 600)
         m2 = FakeVoiceMessage(U, voice_wav, voice=voice_item)
         await mx.mixer_voice_receive(m2)
         check("Пульт доступен по подписке" in m2.log[-1][1] and "buy_pass" in all_callback_data(m2.log[-1][2])
               and m2.bot.downloads == 0 and U not in mx.VOICE_PENDING,
-              "second voice without Pass blocked at receive with buy prompt")
-        out_markup = audio[0][2]
-        check({"mx_l_0", "main_menu"} <= set(all_callback_data(out_markup)), "voice result menu: Пульт / Меню")
+              "second recording without Pass blocked at receive with buy prompt")
 
-        # голосовой трек в истории: открыть, меню только «удалить», без файла не пересобрать
+        # голосовой трек в истории
         cb = await run(mx.mixer_open, f"mx_o_{row['id']}", U)
         datas = all_callback_data(cb.message.log[-1][2])
         check(cb.message.log[-1][0] == "audio" and f"mx_del_{row['id']}" in datas
               and not any(d.startswith(("loop_", "mx_b_", "mx_lay_", "mx_v_")) for d in datas)
               and "🎤" in cb.message.log[-1][1]["caption"], "voice track opens; only delete/navigation actions")
         labels = [b.text for r_ in (await run(mx.mixer_list, "mx_l_0", U)).message.log[-1][2].inline_keyboard for b in r_]
-        check(any(t.startswith("🎤 Тихая ночь + Голос") for t in labels), "voice track listed with 🎤 icon")
+        check(any("Тихая ночь + Голос" in t and t.startswith("🎤") for t in labels),
+              "voice track listed with 🎤 icon")
         os.remove(row["file_path"])
         cb = await run(mx.mixer_open, f"mx_o_{row['id']}", U)
         check(cb.message.log[-1][0] == "answer" and "пересобрать" in cb.message.log[-1][1],
               "voice track with deleted file cannot be rebuilt: warning shown")
 
-        # голос на трек с дорожками (аудиофайл mp3), расширение бита — с Pass
+        # голос на трек с дорожками (mp3) + Pass, затем эффект
         await db.activate_subscription(U)
+        mx._drop_session(U)
         mp3 = os.path.join(work, "long_voice.mp3")
         synth_voice(12).export(mp3, format="mp3")
         mx.VOICE_PENDING[U] = (layer_id, time.time() + 600)
         m = FakeVoiceMessage(U, mp3, audio=SimpleNamespace(file_size=90000, duration=12, mime_type="audio/mpeg", file_name="rap.mp3"))
         await mx.mixer_voice_receive(m)
-        audio = [e for e in m.log if e[0] == "audio"]
+        check("эффект" in m.log[-1][1] and mx._session_live(U), "layered beat: picker after mp3")
+        cb = await run(mx.mixer_voice_effect, "mx_ef_n", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
         check(len(audio) == 1 and audio[0][1]["title"] == "Тихая ночь + Пэд + Голос" and audio[0][1]["duration"] > 8
               and "продлён" in audio[0][1]["caption"], "voice over layered beat from mp3: beat extended",
-              str(audio[0][1]["duration"]) if audio else str(m.log))
+              str(audio[0][1]["duration"]) if audio else str(cb.message.log))
 
         # лимит закончился, пока шла запись
         mx.VOICE_PENDING[USED] = (used_beat, time.time() + 600)
@@ -864,13 +971,17 @@ async def test_voice_handlers(tmp):
         await mx.mixer_voice_receive(m)
         check("лимит" in m.log[-1][1] and m.bot.downloads == 0 and USED not in mx.VOICE_PENDING,
               "limit reached while recording: nothing generated")
-        # админ без лимита
+        # админ без лимита: тоже сначала выбор эффекта
         db.ADMIN_IDS.add(USED)
         mx.VOICE_PENDING[USED] = (used_beat, time.time() + 600)
         m = FakeVoiceMessage(USED, voice_wav, voice=voice_item)
         await mx.mixer_voice_receive(m)
-        check(any(e[0] == "audio" for e in m.log), "admin bypasses limit for voice")
+        check("эффект" in m.log[-1][1] and mx._session_live(USED), "admin reaches effect picker")
+        cb = await run(mx.mixer_voice_effect, "mx_ef_b", USED, audio_message=True)
+        check(any(e[0] == "audio" and "Бейбивойс" in e[1]["title"] for e in cb.message.log),
+              "admin bypasses limit and can apply baby effect")
         db.ADMIN_IDS.discard(USED)
+        mx._drop_session(USED)
 
         # чужой трек в pending (подмена) — не работает
         mx.VOICE_PENDING[U] = (other_id, time.time() + 600)
@@ -879,9 +990,16 @@ async def test_voice_handlers(tmp):
         check("не найден" in m.log[-1][1] and U not in mx.VOICE_PENDING and m.bot.downloads == 0,
               "pending for foreign track is refused")
 
+        # истекшая сессия
+        mx.VOICE_SESSION[U] = {"track_id": beat_id, "path": "missing.ogg", "expires": time.time() - 1, "charged": True}
+        cb = await run(mx.mixer_voice_reeffect, "mx_ee", U)
+        check(cb.alerts and any("истекла" in (a or "") for a in cb.alerts), "expired session rejected")
+
         longest = max(len(d.encode()) for d in all_callback_data(mx.track_menu(await db.get_track(beat_id, U)))
-                      + all_callback_data(mx.result_menu_for(beat_id, True)) + ["mx_vc"])
+                      + all_callback_data(mx.result_menu_for(beat_id, True, re_effect=True))
+                      + all_callback_data(mx.voice_fx_menu()) + ["mx_vc", "mx_ee"])
         check(longest <= 64, "voice callback_data <= 64 bytes", f"max {longest}")
+
     finally:
         os.chdir(cwd)
 

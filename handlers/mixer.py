@@ -30,7 +30,8 @@ from audio.synth import (
 )
 from audio.titles import generate_title, sanitize_filename
 from config import BPM_MAX, BPM_MIN, VALID_STYLES
-from audio.voice import MAX_VOICE_SEC, VoiceError, mix_voice
+from audio.voice import MAX_VOICE_SEC, VoiceError, load_voice, mix_voice, validate_voice
+from audio.voice_fx import FX_CODES, VOICE_FX, voice_title
 from db import (
     check_daily_limit, count_mixable, count_tracks, delete_track, find_loop_track,
     find_track_by_seed, get_or_create_user, get_track, increment_daily_count,
@@ -49,7 +50,9 @@ KIND_ICON = {"beat": "🥁", "loop": "🔁", "mix": "🎛", "layer": "➕", "voi
 
 # Ожидание голосовой записи: user_id -> (id трека, время истечения). В памяти: при перезапуске бота сбрасывается.
 VOICE_TTL = 600
-VOICE_PENDING = {}
+VOICE_PENDING = {}          # uid -> (track_id, expires) ожидание записи
+VOICE_SESSION = {}          # uid -> {track_id, path, expires, charged, remaining}
+VOICE_PENDING_DIR = "tracks/pending"
 VOICE_MAX_FILE = 20 * 1024 * 1024
 AUDIO_EXTS = {".ogg", ".oga", ".opus", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".webm"}
 
@@ -204,8 +207,10 @@ async def show_beat_desk(callback: CallbackQuery, track: dict, header: str = Non
     await show_screen(callback, text, beat_desk_menu(track))
 
 
-def result_menu_for(track_id: int, can_add_layer: bool) -> InlineKeyboardMarkup:
+def result_menu_for(track_id: int, can_add_layer: bool, re_effect: bool = False) -> InlineKeyboardMarkup:
     rows = []
+    if re_effect:
+        rows.append([InlineKeyboardButton(text="🔄 Другой эффект", callback_data="mx_ee")])
     if can_add_layer:
         rows.append([
             InlineKeyboardButton(text="➕ Ещё дорожка", callback_data=f"mx_lay_{track_id}"),
@@ -219,7 +224,12 @@ def result_menu_for(track_id: int, can_add_layer: bool) -> InlineKeyboardMarkup:
 
 
 def _voice_note(meta: dict) -> str:
-    note = "🎤 Голос поверх бита"
+    code = meta.get("effect") or "n"
+    fx = VOICE_FX.get(code, {})
+    if fx.get("title"):
+        note = f"🎤 Голос ({fx['title']})"
+    else:
+        note = "🎤 Голос поверх бита"
     if meta.get("extended"):
         note += " · бит продлён под голос"
     if meta.get("trimmed"):
@@ -735,6 +745,51 @@ async def mixer_run_layer(callback: CallbackQuery):
         await callback.message.answer(f"❌ Ошибка дорожки: {str(e)}", reply_markup=main_menu())
 
 
+
+def _drop_session(uid: int):
+    """Удаляет сессию эффекта и её временный файл (файл закрыт заранее)."""
+    sess = VOICE_SESSION.pop(uid, None)
+    if sess and sess.get("path"):
+        try:
+            os.remove(sess["path"])
+        except OSError:
+            pass
+
+
+def _purge_sessions():
+    now = time.time()
+    for uid in list(VOICE_SESSION):
+        sess = VOICE_SESSION[uid]
+        if sess.get("expires", 0) < now or not os.path.isfile(sess.get("path") or ""):
+            _drop_session(uid)
+
+
+def _session_live(uid: int):
+    _purge_sessions()
+    sess = VOICE_SESSION.get(uid)
+    if not sess:
+        return None
+    if sess.get("expires", 0) < time.time() or not os.path.isfile(sess.get("path") or ""):
+        _drop_session(uid)
+        return None
+    return sess
+
+
+def voice_fx_menu() -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(text=VOICE_FX["r"]["button"], callback_data="mx_ef_r"),
+            InlineKeyboardButton(text=VOICE_FX["b"]["button"], callback_data="mx_ef_b"),
+        ],
+        [
+            InlineKeyboardButton(text=VOICE_FX["d"]["button"], callback_data="mx_ef_d"),
+            InlineKeyboardButton(text=VOICE_FX["n"]["button"], callback_data="mx_ef_n"),
+        ],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="mx_vc")],
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 # --- 🎤 Голос ---
 
 def _pending_user(message: Message) -> bool:
@@ -781,7 +836,9 @@ async def mixer_voice_start(callback: CallbackQuery):
 
 @router.callback_query(F.data == "mx_vc")
 async def mixer_voice_cancel(callback: CallbackQuery):
-    VOICE_PENDING.pop(callback.from_user.id, None)
+    uid = callback.from_user.id
+    VOICE_PENDING.pop(uid, None)
+    _drop_session(uid)
     await show_history(callback, 0, header="❌ Запись голоса отменена.")
     await callback.answer()
 
@@ -813,45 +870,128 @@ async def mixer_voice_receive(message: Message):
                              reply_markup=_voice_cancel_menu())
         return
 
-    # доступ и лимит ещё раз (попытка могла уйти, пока шла запись)
+    # доступ и лимит ещё раз (попытка могла уйти, пока шла запись). Попытку не занимаем:
+    # списывается только после первого успешного сведения с выбранным эффектом.
     remaining = await _gate_paid_message(message)
     if remaining is None:
         VOICE_PENDING.pop(uid, None)
         return
-    if not await reserve_mixer_trial(uid):
-        VOICE_PENDING.pop(uid, None)
-        await message.answer(MIXER_LOCKED_TEXT, reply_markup=buy_pass_menu(), parse_mode="Markdown")
+
+    _drop_session(uid)
+    os.makedirs(VOICE_PENDING_DIR, exist_ok=True)
+    src = os.path.join(
+        VOICE_PENDING_DIR,
+        f"{uid}_voice_{int(time.time())}" + (ext if ext in AUDIO_EXTS else ".ogg"),
+    )
+    try:
+        # Windows: качаем в память и пишем файл сами, чтобы он был закрыт до чтения ffmpeg
+        buf = await message.bot.download(item)
+        with open(src, "wb") as f:
+            f.write(buf.getvalue())
+        validate_voice(load_voice(src))
+    except VoiceError as e:
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        await message.answer(f"⚠️ {e}", reply_markup=_voice_cancel_menu())
+        return
+    except Exception as e:
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        await message.answer(f"❌ Не удалось сохранить запись: {str(e)}", reply_markup=_voice_cancel_menu())
         return
 
-    VOICE_PENDING.pop(uid, None)       # дальше повторные файлы игнорируются, пока идёт сведение
-    status = await message.answer("🎚 Свожу голос с битом...")
-    title = f"{track['title']} + Голос"
+    VOICE_PENDING.pop(uid, None)
+    VOICE_SESSION[uid] = {
+        "track_id": track["id"],
+        "path": src,
+        "expires": time.time() + VOICE_TTL,
+        "charged": False,
+        "remaining": remaining,
+    }
+    await message.answer(
+        "🎤 **Выбери эффект для голоса**\n"
+        "Потом можно нажать «🔄 Другой эффект» и пересвести ту же запись бесплатно (пока файл жив, 10 минут).",
+        reply_markup=voice_fx_menu(),
+        parse_mode="Markdown",
+    )
+
+
+@router.callback_query(F.data == "mx_ee")
+async def mixer_voice_reeffect(callback: CallbackQuery):
+    """Показать выбор эффекта ещё раз для той же записи (бесплатно)."""
+    if not _session_live(callback.from_user.id):
+        await callback.answer("Запись не найдена или истекла. Запиши голос заново.", show_alert=True)
+        return
+    await show_screen(
+        callback,
+        "🎤 **Выбери эффект для голоса**\nПересведение той же записи бесплатно.",
+        voice_fx_menu(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("mx_ef_"))
+async def mixer_voice_effect(callback: CallbackQuery):
+    """Сводит выбранный эффект с битом. Первое сведение записи считает генерацию, повтор — нет."""
+    code = callback.data[len("mx_ef_"):]
+    if code not in VOICE_FX:
+        await callback.answer("Неизвестный эффект", show_alert=True)
+        return
+    uid = callback.from_user.id
+    sess = _session_live(uid)
+    if not sess:
+        await callback.answer("Запись не найдена или истекла. Запиши голос заново.", show_alert=True)
+        return
+    track = await get_track(sess["track_id"], uid)
+    if not track or not can_voice(track):
+        _drop_session(uid)
+        await callback.answer("Трек не найден", show_alert=True)
+        return
+
+    remaining = sess.get("remaining", -1)
+    first = not sess["charged"]
+    if first:
+        rem = await _gate_paid(callback)
+        if rem is None:
+            return
+        if not await reserve_mixer_trial(uid):
+            await notify_mixer_locked(callback)
+            return
+        remaining = rem
+
+    title = voice_title(track["title"], code)
+    await show_screen(callback, f"🎚 Свожу голос с битом…\n{VOICE_FX[code]['button']}")
+    await callback.answer()
     try:
         base = voice_base(track)
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            src = os.path.join(tmp, "voice" + (ext if ext in AUDIO_EXTS else ".ogg"))
-            # Windows: качаем в память и пишем файл сами, чтобы он был закрыт до чтения ffmpeg
-            buf = await message.bot.download(item)
-            with open(src, "wb") as f:
-                f.write(buf.getvalue())
-            info = {}
+        info = {}
 
-            def render(wav):
-                info.update(mix_voice(base, src, wav))
+        def render(wav):
+            info.update(mix_voice(base, sess["path"], wav, effect=code))
 
-            tag = f"voice_{track['style']}_{track['bpm']}_{random.randrange(16**6):06x}"
-            final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
-            await _render_to_ogg(render, title, final_path)
+        tag = f"voice_{code}_{track['style']}_{track['bpm']}_{random.randrange(16**6):06x}"
+        final_path = track_file_path(uid, sanitize_filename(title, max_len=60), tag)
+        await _render_to_ogg(render, title, final_path)
         meta = {
             "base_id": track["id"], "voice_ms": info["voice_ms"],
             "extended": info["extended"], "trimmed": info["trimmed"],
+            "effect": code,
         }
         new_id = await save_track(
             uid, track["style"], track["bpm"], final_path,
-            title=title, seed=None, duration=info["total_sec"], kind="voice", parent_id=track["id"], meta=meta,
+            title=title, seed=None, duration=info["total_sec"], kind="voice",
+            parent_id=track["id"], meta=meta,
         )
-        await increment_daily_count(uid)
-        await message.answer_audio(
+        if first:
+            await increment_daily_count(uid)
+            sess["charged"] = True
+        sess["expires"] = time.time() + VOICE_TTL
+        sess["remaining"] = remaining
+        await callback.message.answer_audio(
             audio=FSInputFile(final_path),
             title=title,
             duration=info["total_sec"],
@@ -860,21 +1000,23 @@ async def mixer_voice_receive(message: Message):
                 title, track["style"], track["bpm"], duration=info["total_sec"], note=_voice_note(meta)
             ),
             parse_mode="Markdown",
-            reply_markup=result_menu_for(new_id, can_add_layer=False),
+            reply_markup=result_menu_for(new_id, can_add_layer=False, re_effect=True),
         )
-        if remaining != -1 and remaining <= 1:
-            await message.answer(
+        if first and remaining != -1 and remaining <= 1:
+            await callback.message.answer(
                 "Это был последний трек на сегодня.\nКупите Pass для безлимита:",
                 reply_markup=buy_pass_menu(),
             )
     except VoiceError as e:
-        # запись не подошла — попытку и лимит не списываем, ждём другую
-        await release_mixer_trial(uid)
-        VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
-        await message.answer(f"⚠️ {e}", reply_markup=_voice_cancel_menu())
+        if first:
+            await release_mixer_trial(uid)
+            sess["charged"] = False
+        await callback.message.answer(f"⚠️ {e}", reply_markup=voice_fx_menu())
     except Exception as e:
-        await release_mixer_trial(uid)
-        await message.answer(f"❌ Ошибка сведения голоса: {str(e)}", reply_markup=main_menu())
+        if first:
+            await release_mixer_trial(uid)
+            sess["charged"] = False
+        await callback.message.answer(f"❌ Ошибка сведения голоса: {str(e)}", reply_markup=voice_fx_menu())
 
 
 # --- Удаление ---

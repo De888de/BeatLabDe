@@ -14,6 +14,7 @@ from pydub.silence import detect_leading_silence
 
 from audio.layers import render_layer
 from audio.synth import FADE_OUT_MS, SAMPLE_RATE, _fit_len, mix_stems, render_stems
+from audio.voice_fx import apply_voice_effect
 
 MAX_VOICE_SEC = 55          # максимум длины записи
 MAX_TOTAL_SEC = 60          # максимум длины результата
@@ -49,8 +50,8 @@ def _reverb(voice: AudioSegment) -> AudioSegment:
     return out
 
 
-def process_voice(voice: AudioSegment, reverb: bool = True) -> AudioSegment:
-    """Подготовка голоса к сведению. Возвращает моно-сегмент с пиком ≈ VOICE_PEAK·FS."""
+def validate_voice(voice: AudioSegment) -> AudioSegment:
+    """Проверяет длину и тишину, обрезает тишину в начале. Без эффекта и без нормализации."""
     if len(voice) < MIN_VOICE_MS:
         raise VoiceError("Запись слишком короткая (меньше полсекунды).")
     if voice.max_dBFS < SILENCE_DB:
@@ -60,10 +61,23 @@ def process_voice(voice: AudioSegment, reverb: bool = True) -> AudioSegment:
     lead = detect_leading_silence(voice, silence_threshold=-45.0, chunk_size=10)
     if lead > 120:
         voice = voice[lead - 120:]
+    return voice
+
+
+def process_voice(voice: AudioSegment, reverb: bool = True, effect: str = "n") -> AudioSegment:
+    """Подготовка голоса к сведению. effect: n/r/b/d. Пик ≈ VOICE_PEAK·FS."""
+    voice = validate_voice(voice)
     voice = voice.high_pass_filter(80)
+    if effect and effect != "n":
+        voice = apply_voice_effect(voice, effect)
+        # после сдвига/растяжения длина могла вырасти — режем по потолку записи+запас
+        if len(voice) > (MAX_VOICE_SEC + 15) * 1000:
+            voice = voice[: (MAX_VOICE_SEC + 15) * 1000].fade_out(80)
     voice = effects.normalize(voice, headroom=3.0)
     voice = effects.compress_dynamic_range(voice, threshold=-22.0, ratio=3.0, attack=5.0, release=80.0)
-    if reverb:
+    if effect == "d":
+        pass  # у Добрыни уже своя тёмная реверберация
+    elif reverb:
         voice = _reverb(voice)
     return _scale_to_peak(voice, VOICE_PEAK)
 
@@ -113,12 +127,13 @@ def _base_stems(base: dict, total_sec: int):
     return stems, extra
 
 
-def mix_voice(base: dict, voice_path: str, output_path: str, reverb: bool = True):
+def mix_voice(base: dict, voice_path: str, output_path: str, reverb: bool = True, effect: str = "n"):
     """Сводит бит base (dict: style,bpm,duration,seed,layers?) с записью voice_path.
 
-    Возвращает dict {total_sec, voice_ms, extended, trimmed}.
+    effect: n (без), r (робот), b (бейбивойс), d (Добрыня).
+    Возвращает dict {total_sec, voice_ms, extended, trimmed, effect}.
     """
-    voice = process_voice(load_voice(voice_path), reverb=reverb)
+    voice = process_voice(load_voice(voice_path), reverb=reverb, effect=effect)
     bpm = int(base["bpm"])
     bar_ms = 4 * 60000 / bpm
     total_sec = plan_total_sec(len(voice), int(base["duration"]), bpm)
@@ -142,4 +157,5 @@ def mix_voice(base: dict, voice_path: str, output_path: str, reverb: bool = True
         "voice_ms": len(voice),
         "extended": total_sec > int(base["duration"]),
         "trimmed": trimmed,
+        "effect": effect or "n",
     }
