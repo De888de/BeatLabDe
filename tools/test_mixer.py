@@ -20,12 +20,13 @@ from audio.convert import wav_to_ogg  # noqa: E402
 from audio.layers import LAYER_KINDS, render_layer  # noqa: E402
 from audio.mixer import MIX_MODES, add_layers, mix_beats, new_layer, render_recipe  # noqa: E402
 from audio.synth import (  # noqa: E402
-    SAMPLE_RATE, duck_to_kicks, generate_beat, generate_loop, generate_loop_repeats,
+    SAMPLE_RATE, duck_to_kicks, generate_beat, generate_loop, generate_loop_repeats, plan_key,
     loop_bars_for_bpm, loop_length_samples, loop_repeat_choices, loop_unit_seconds,
     repeat_loop, render_stems,
 )
 from audio.voice import (  # noqa: E402
-    VoiceError, duck_envelope, load_voice, mix_voice, plan_total_sec, process_voice,
+    VoiceError, duck_envelope, load_voice, mix_voice, plan_total_ms, plan_total_sec, process_voice,
+    source_length_ms,
 )
 from audio.voice_fx import (  # noqa: E402
     FX_CODES, VOICE_FX, apply_voice_effect, voice_title,
@@ -454,21 +455,23 @@ def test_voice_audio(tmp):
     info = mix_voice(base, wav_long, out)
     seg = AudioSegment.from_wav(out)
     bar_ms = 4 * 60000 / 90
-    expect = plan_total_sec(info["voice_ms"], 8, 90)
-    audio_ok(seg, expect * 1000, f"voice mix long voice extends beat to {expect} s")
-    check(info["extended"] and expect * 1000 - info["voice_ms"] >= bar_ms - 1000, "long voice: +1 bar after voice", str(info))
+    expect_ms, _ = plan_total_ms(info["voice_ms"], 8000, 90)
+    audio_ok(seg, int(round(expect_ms)), f"voice mix long voice extends beat to {expect_ms/1000:.3f} s")
+    check(info["extended"] and expect_ms - info["voice_ms"] >= bar_ms - 20, "long voice: +1 bar after voice", str(info))
     tail = seg[-int(bar_ms * 0.8):-700]
     check(tail.dBFS > -45, "beat keeps playing for the last bar", f"{tail.dBFS:.1f} dBFS")
 
-    # потолок 60 с: 55-секундный голос на медленном бите — бит продлён, голос при необходимости обрезан
+    # потолок 120 с: 54.5 с голос @ 40 BPM больше не упирается в 60 с — продлевается до голоса + 1 такт
     wav55 = os.path.join(tmp, "v55.wav")
     synth_voice(54.5).export(wav55, format="wav")
     slow = {"style": "house", "bpm": 40, "duration": 8, "seed": 5}
     out = os.path.join(tmp, "vm_cap.wav")
     info = mix_voice(slow, wav55, out)
     seg = AudioSegment.from_wav(out)
-    audio_ok(seg, 60000, "voice mix capped at 60 s (slow 40 BPM, ~55 s voice)")
-    check(info["total_sec"] == 60 and info["trimmed"], "voice trimmed to leave 1 bar", str(info))
+    expect_ms, _ = plan_total_ms(info["voice_ms"], 8000, 40)
+    audio_ok(seg, int(round(expect_ms)), "voice mix 54.5 s @ 40 BPM extends under 120 s cap")
+    check(info["extended"] and not info["trimmed"] and info["total_sec"] > 60,
+          "no longer trimmed at 60 s", str(info))
 
     # некорректные записи
     for label, voice_seg in (
@@ -518,7 +521,7 @@ def test_voice_audio(tmp):
     ratio = len(robot) / max(len(dry), 1)
     check(1.10 < ratio < 1.45, "robot is slowed ~0.8x (longer)", f"len ratio {ratio:.2f}")
 
-    for code, name in (("n", "dry"), ("r", "robot"), ("b", "baby"), ("d", "demon")):
+    for code, name in (("n", "dry"), ("r", "robot"), ("b", "baby"), ("d", "demon"), ("a", "autotune")):
         out = os.path.join(tmp, f"vm_{code}.wav")
         info = mix_voice(base, dry_path, out, effect=code)
         seg = AudioSegment.from_wav(out)
@@ -528,9 +531,117 @@ def test_voice_audio(tmp):
                   f"voice mix effect {name} metadata and no clip", f"peak {seg.max}")
     check(voice_title("Ночь", "r") == "Ночь + Голос (Робот)"
           and voice_title("Ночь", "b") == "Ночь + Голос (Бейбивойс)"
-          and voice_title("Ночь", "d") == "Ночь + Голос (Добрыня)"
+          and voice_title("Ночь", "d") == "Ночь + Голос (Тёмный властелин)"
+          and voice_title("Ночь", "a") == "Ночь + Голос (Автотюн)"
           and voice_title("Ночь", "n") == "Ночь + Голос",
           "voice titles include the effect suffix")
+
+    # --- длина = исходник (короткий голос) / продление (длинный) на битах, лупе, миксе, слоях ---
+    # короткие биты 8 / 16 / 30 с
+    for sec in (8, 16, 30):
+        bsec = {"style": "hip-hop", "bpm": 90, "duration": sec, "seed": 4242, "kind": "beat"}
+        out = os.path.join(tmp, f"vm_{sec}s.wav")
+        info = mix_voice(bsec, ogg, out)
+        audio_ok(AudioSegment.from_wav(out), sec * 1000, f"short voice keeps {sec} s beat length")
+        check(not info["extended"], f"short voice on {sec}s beat is not extended")
+
+    # луп ×3 и ×5: точное число сэмплов, хвост после голоса живой
+    bars = loop_bars_for_bpm(124)
+    unit_frames = loop_length_samples(124, bars)
+    for n in (3, 5):
+        loop_base = {
+            "kind": "loop", "style": "house", "bpm": 124, "seed": 4242,
+            "duration": int(round(bars * n * 240 / 124)), "bars": bars, "repeats": n,
+        }
+        out = os.path.join(tmp, f"vm_loopx{n}.wav")
+        info = mix_voice(loop_base, ogg, out)
+        seg = AudioSegment.from_wav(out)
+        expect_frames = unit_frames * n
+        check(abs(int(seg.frame_count()) - expect_frames) <= 1,
+              f"short voice on loop ×{n} keeps exact N×loop samples",
+              f"{int(seg.frame_count())}/{expect_frames}")
+        check(not info["extended"], f"short voice on loop ×{n} is not extended")
+        tail = seg[-800:-80]
+        check(tail.dBFS > -45, f"loop ×{n}: beat continues after the voice", f"{tail.dBFS:.1f} dBFS")
+
+    # 8 тактов @ 80 BPM ×5 = 120 с — короткий голос не обрезает, потолок держится
+    bars80, choices80 = loop_repeat_choices(80, bars=8, max_sec=120)
+    check(5 in choices80, "8 bars @ 80 BPM ×5 is allowed at 120 s cap")
+    loop120 = {
+        "kind": "loop", "style": "house", "bpm": 80, "seed": 11,
+        "duration": 120, "bars": bars80, "repeats": 5,
+    }
+    out = os.path.join(tmp, "vm_loop120.wav")
+    info = mix_voice(loop120, ogg, out)
+    seg = AudioSegment.from_wav(out)
+    expect_frames = loop_length_samples(80, bars80) * 5
+    check(abs(int(seg.frame_count()) - expect_frames) <= 1 and abs(len(seg) / 1000 - 120) < 0.05,
+          "loop ×5 @ 80 BPM stays 120 s under the new cap",
+          f"frames {int(seg.frame_count())}/{expect_frames} len {len(seg)}")
+    check(not info["extended"] and not info["trimmed"], "120 s loop is not trimmed or extended")
+
+    # микс и слои: короткий голос сохраняет длину исходника
+    mix_base = {
+        "kind": "mix", "style": "hip-hop", "bpm": 90, "duration": 8,
+        "mode": "d",
+        "a": {"style": "hip-hop", "bpm": 90, "duration": 8, "seed": 4242},
+        "b": {"style": "techno", "bpm": 128, "duration": 8, "seed": 7},
+    }
+    out = os.path.join(tmp, "vm_mix.wav")
+    mix_voice(mix_base, ogg, out)
+    audio_ok(AudioSegment.from_wav(out), 8000, "short voice keeps mix length (8 s)")
+
+    # длинный голос на коротком лупе ×2 (4 такта): ещё целые круги, не длина голоса
+    wav_loop_long = os.path.join(tmp, "loop_long.wav")
+    synth_voice(20).export(wav_loop_long, format="wav")
+    short_bars = 4
+    short_unit = loop_length_samples(124, short_bars)
+    loop2 = {
+        "kind": "loop", "style": "house", "bpm": 124, "seed": 4242,
+        "duration": int(round(short_bars * 2 * 240 / 124)), "bars": short_bars, "repeats": 2,
+    }
+    source2 = source_length_ms(loop2)
+    out = os.path.join(tmp, "vm_loop2_long.wav")
+    info = mix_voice(loop2, wav_loop_long, out)
+    seg = AudioSegment.from_wav(out)
+    expect_ms, expect_n = plan_total_ms(info["voice_ms"], source2, 124,
+                                        unit_ms=short_unit * 1000.0 / SAMPLE_RATE)
+    check(abs(int(seg.frame_count()) - int(round(expect_ms * SAMPLE_RATE / 1000.0))) <= 1
+          and info["extended"] and expect_n > 2,
+          "long voice on loop ×2 extends by whole repeats",
+          f"repeats {expect_n} frames {int(seg.frame_count())} info={info}")
+
+    # «Другой эффект»: та же длина
+    out_a = os.path.join(tmp, "vm_re_n.wav")
+    out_b = os.path.join(tmp, "vm_re_a.wav")
+    ia = mix_voice(base, dry_path, out_a, effect="n")
+    ib = mix_voice(base, dry_path, out_b, effect="a")
+    check(abs(ia["total_ms"] - ib["total_ms"]) <= 2 and abs(len(AudioSegment.from_wav(out_a)) - len(AudioSegment.from_wav(out_b))) <= 2,
+          "re-effect keeps the same mix length", f"{ia['total_ms']} vs {ib['total_ms']}")
+
+    # автотюн: 270 Гц → ближайшая хроматика (~C#4 277 Гц); с ключом бита — ступень лада
+    off = Sine(270).to_audio_segment(duration=1200, volume=-8).set_channels(1).set_frame_rate(44100)
+    tuned = apply_voice_effect(off, "a")
+    f_tuned = estimate_f0(tuned)
+    chromatic = 440.0 * (2 ** ((round(69 + 12 * np.log2(270 / 440.0)) - 69) / 12.0))
+    check(abs(f_tuned - chromatic) < 8,
+          "autotune snaps 270 Hz to nearest chromatic", f"{f_tuned:.1f} Hz (expect {chromatic:.1f})")
+    root, scale, sname = plan_key("hip-hop", 4242)
+    tuned_k = apply_voice_effect(off, "a", key=(root, scale))
+    f_key = estimate_f0(tuned_k)
+    # ожидаемая ступень
+    best, best_d = 270.0, 99.0
+    for k in range(-3, 8):
+        for deg in scale:
+            freq = root * (2 ** (k + deg / 12.0))
+            if 60 <= freq <= 1400:
+                d = abs(np.log2(freq / 270.0))
+                if d < best_d:
+                    best, best_d = freq, d
+    check(abs(f_key - best) < 8,
+          f"autotune snaps 270 Hz to beat key ({sname})", f"{f_key:.1f} Hz (expect {best:.1f})")
+    check("Автотюн (аля Шер)" in VOICE_FX["a"]["button"] and VOICE_FX["d"]["button"] == "😈 Тёмный властелин",
+          "picker labels: Автотюн (аля Шер) and Тёмный властелин")
 
 
 async def test_handlers(tmp):
@@ -920,9 +1031,14 @@ async def test_voice_handlers(tmp):
               "re-mixing the same recording is free (no trial/daily charge)")
         cb = await run(mx.mixer_voice_effect, "mx_ef_d", U, audio_message=True)
         audio = [e for e in cb.message.log if e[0] == "audio"]
-        check(len(audio) == 1 and "Добрыня" in audio[0][1]["title"]
+        check(len(audio) == 1 and "Тёмный властелин" in audio[0][1]["title"]
               and (await db.check_daily_limit(U))[1] == rem_after,
-              "demon re-effect also free")
+              "dark-lord re-effect also free")
+        cb = await run(mx.mixer_voice_effect, "mx_ef_a", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        check(len(audio) == 1 and "Автотюн" in audio[0][1]["title"]
+              and (await db.check_daily_limit(U))[1] == rem_after,
+              "autotune re-effect also free")
 
         # неизвестный эффект
         cb = await run(mx.mixer_voice_effect, "mx_ef_z", U)
@@ -1139,6 +1255,10 @@ async def test_loop_handlers(tmp):
         row = (await db.list_tracks(U, 1, 0))[0]
         check(row["kind"] == "loop" and row["meta"].get("repeats") == 3 and row["meta"].get("bars") == bars
               and await db.count_tracks(U) == before + 1, "loop ×3 saved to history as kind=loop")
+        loop_datas = all_callback_data(audio[0][2])
+        check(f"mx_v_{row['id']}" in loop_datas,
+              "loop result 🎤 Голос points at the loop, not the 8 s beat")
+        check(f"mx_lay_{beat_id}" in loop_datas, "loop result 🎚 Пульт still opens the beat desk")
         check((await db.check_daily_limit(U))[1] == rem_before and await db.mixer_access(U) == access_before,
               "loop stays free: daily limit and mixer trial untouched")
         # повтор той же склейки не дублирует запись
@@ -1166,6 +1286,15 @@ async def test_loop_handlers(tmp):
         check(cb.message.log[-1][0] == "audio" and os.path.exists(loop_row["file_path"])
               and " × 3" in cb.message.log[-1][1]["caption"],
               "loop ×N regenerated from recipe after missing file")
+        opened = all_callback_data(cb.message.log[-1][2]) if len(cb.message.log[-1]) > 2 else all_callback_data(cb.message.log[-1][1].get("reply_markup") if isinstance(cb.message.log[-1][1], dict) else None)
+        # mixer_open for a loop answers with audio then may also send a menu; collect all markups
+        all_open = []
+        for ev in cb.message.log:
+            if ev[0] == "audio":
+                all_open += all_callback_data(ev[2])
+            elif ev[0] in ("answer", "edit") and ev[2] is not None:
+                all_open += all_callback_data(ev[2])
+        check(f"mx_v_{loop_row['id']}" in all_open, "opened loop from history has 🎤 Голос on the loop id")
 
         # hip-hop в callback (дефис) и лимит 64 байт на запуск
         cbdata = "loop_hip-hop_200_30_2147483647_5"

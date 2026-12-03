@@ -100,18 +100,43 @@ def can_layer(t: dict) -> bool:
 
 
 def can_voice(t: dict) -> bool:
-    """Голос накладывается на бит или бит с дорожками (их можно пересобрать нужной длины по seed)."""
+    """Голос накладывается на бит, слои, луп или микс (их можно пересобрать нужной длины по рецепту)."""
+    kind = t["kind"]
+    if kind == "loop":
+        return t.get("seed") is not None
+    if kind == "mix":
+        meta = t.get("meta") or {}
+        return all(k in meta for k in ("a", "b", "mode"))
     return can_layer(t)
 
 
 def voice_base(t: dict) -> dict:
-    """Рецепт основы для голоса: {style,bpm,duration,seed[,layers]}."""
-    if t["kind"] == "layer":
+    """Рецепт основы для голоса: kind + параметры, достаточные чтобы пересобрать исходник."""
+    kind = t["kind"]
+    if kind == "layer":
         base = dict(t["meta"]["base"])
         base["layers"] = list(t["meta"]["layers"])
         base["style"], base["bpm"] = t["style"], t["bpm"]
+        base["kind"] = "layer"
         return base
-    return {"style": t["style"], "bpm": t["bpm"], "duration": t["duration"], "seed": t["seed"]}
+    if kind == "loop":
+        meta = t.get("meta") or {}
+        return {
+            "kind": "loop",
+            "style": t["style"], "bpm": t["bpm"], "seed": t["seed"],
+            "duration": t["duration"],
+            "bars": meta.get("bars") or loop_bars_for_bpm(int(t["bpm"])),
+            "repeats": int(meta.get("repeats") or 1),
+        }
+    if kind == "mix":
+        meta = t.get("meta") or {}
+        return {
+            "kind": "mix",
+            "style": t["style"], "bpm": t["bpm"],
+            "duration": t["duration"],
+            "mode": meta["mode"], "a": meta["a"], "b": meta["b"],
+        }
+    return {"kind": "beat", "style": t["style"], "bpm": t["bpm"], "duration": t["duration"], "seed": t["seed"]}
 
 
 def can_regenerate(t: dict) -> bool:
@@ -128,8 +153,11 @@ def can_regenerate(t: dict) -> bool:
     return False
 
 
-def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = None):
-    """Клавиатура под только что созданным битом. «Пульт» открывает дорожки этого бита."""
+def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = None, voice_id: int = None):
+    """Клавиатура под только что созданным битом. «Пульт» открывает дорожки этого бита.
+
+    voice_id — трек, на который наложится голос (луп ×N, а не исходный 8/16/30 с бит).
+    """
     # callback_data до 64 байт: loop_hip-hop_200_30_2147483647_5 = 32 байта
     rows = [
         [
@@ -137,8 +165,10 @@ def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = 
             InlineKeyboardButton(text="🎲 Ещё вариант", callback_data=f"more_{style}_{bpm}_{duration}"),
         ],
     ]
+    vid = voice_id or track_id
+    if vid:
+        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{vid}")])
     if track_id:
-        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{track_id}")])
         pult = f"mx_lay_{track_id}"
     else:
         pult = "mx_l_0"
@@ -524,6 +554,8 @@ async def _send_loop_repeats(callback: CallbackQuery, style, bpm, duration, seed
                 title=loop_title, seed=seed, duration=dur_int, kind="loop",
                 meta={"bars": bars, "repeats": repeats},
             )
+        loop_row = await find_loop_track(uid, seed, repeats)
+        loop_id = loop_row["id"] if loop_row else None
         beat = await find_track_by_seed(uid, "beat", seed)
         track_id = beat["id"] if beat else None
         await callback.message.answer_audio(
@@ -533,7 +565,7 @@ async def _send_loop_repeats(callback: CallbackQuery, style, bpm, duration, seed
             performer=ARTIST,
             caption=beat_caption(loop_title, style, bpm, bars=bars, repeats=repeats),
             parse_mode="Markdown",
-            reply_markup=result_menu(style, bpm, duration, seed, track_id),
+            reply_markup=result_menu(style, bpm, duration, seed, track_id, voice_id=loop_id),
         )
     except Exception as e:
         await callback.message.answer(f"❌ Ошибка лупа: {str(e)}", reply_markup=main_menu())
@@ -783,8 +815,9 @@ def voice_fx_menu() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text=VOICE_FX["d"]["button"], callback_data="mx_ef_d"),
-            InlineKeyboardButton(text=VOICE_FX["n"]["button"], callback_data="mx_ef_n"),
+            InlineKeyboardButton(text=VOICE_FX["a"]["button"], callback_data="mx_ef_a"),
         ],
+        [InlineKeyboardButton(text=VOICE_FX["n"]["button"], callback_data="mx_ef_n")],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="mx_vc")],
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)

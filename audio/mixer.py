@@ -27,25 +27,30 @@ def layer_title(base_title: str, layer_kinds) -> str:
     return f"{base_title} + " + " + ".join(names)
 
 
-def _stems_for(p: dict, bpm=None, key=None):
-    return render_stems(p["style"], int(bpm or p["bpm"]), int(p["duration"]), int(p["seed"]), key=key)
+def _stems_for(p: dict, bpm=None, key=None, duration=None, duration_ms=None):
+    dur = duration if duration is not None else p["duration"]
+    return render_stems(
+        p["style"], int(bpm or p["bpm"]), int(math.ceil(float(dur))), int(p["seed"]),
+        key=key, duration_ms=duration_ms,
+    )
 
 
-def mix_beats(a: dict, b: dict, mode: str, output_path: str):
+def mix_beats(a: dict, b: dict, mode: str, output_path: str, duration_ms: int = None):
     """Микс бита A с битом B. a/b: {style, bpm, duration, seed}. BPM и длина берутся у A.
 
     B пересобирается из своего seed в BPM A (и, где нужно, в тональности A).
+    duration_ms — переопределить длину (для голоса поверх микса).
     """
     if mode not in MIX_MODES:
         raise ValueError(f"Неизвестный режим микса: {mode}")
     bpm = int(a["bpm"])
-    A = _stems_for(a)
+    A = _stems_for(a, duration_ms=duration_ms)
     meta = A["meta"]
     duration_ms = meta["duration_ms"]
     key = (meta["root_hz"], meta["scale"])
 
     if mode == "x":
-        B = _stems_for(b, bpm=bpm)
+        B = _stems_for(b, bpm=bpm, duration_ms=duration_ms)
         full_a = mix_stems(A)
         full_b = mix_stems(B)
         bar_ms = meta["bar_ms"]
@@ -56,7 +61,7 @@ def mix_beats(a: dict, b: dict, mode: str, output_path: str):
         out = out.overlay(full_b[split_ms:].fade_in(xf), position=split_ms)
         out = effects.normalize(out, headroom=1.0)
     else:
-        B = _stems_for(b, bpm=bpm, key=key)
+        B = _stems_for(b, bpm=bpm, key=key, duration_ms=duration_ms)
         if mode == "d":
             parts = [(A["drums"], False), (B["bass"], True), (A["extra"], False), (B["ambient"], False)]
         else:

@@ -1,4 +1,4 @@
-"""Эффекты для голосовой записи: робот, бейбивойс, Добрыня.
+"""Эффекты для голосовой записи: робот, бейбивойс, Тёмный властелин, автотюн.
 
 Сдвиг высоты: ffmpeg asetrate + atempo (есть в Windows essentials; rubberband не нужен).
 Металлические/искажающие окраски — numpy. Если ffmpeg недоступен, остаётся ресэмпл
@@ -20,7 +20,8 @@ VOICE_FX = {
     "n": {"button": "Без эффекта", "title": None, "note": "без эффекта"},
     "r": {"button": "🤖 Медленный робот", "title": "Робот", "note": "медленный робот"},
     "b": {"button": "👶 Бейбивойс", "title": "Бейбивойс", "note": "бейбивойс"},
-    "d": {"button": "😈 Добрыня из преисподней", "title": "Добрыня", "note": "Добрыня из преисподней"},
+    "d": {"button": "😈 Тёмный властелин", "title": "Тёмный властелин", "note": "Тёмный властелин"},
+    "a": {"button": "🎤 Автотюн (аля Шер)", "title": "Автотюн", "note": "автотюн аля Шер"},
 }
 FX_CODES = tuple(VOICE_FX)
 
@@ -229,8 +230,154 @@ def _fx_demon(seg: AudioSegment) -> AudioSegment:
     return v
 
 
-def apply_voice_effect(seg: AudioSegment, code: str) -> AudioSegment:
-    """Накладывает эффект. 'n' / неизвестный код — без изменений. Моно, 44.1 кГц."""
+def _yin_f0(frame, sr, fmin=65.0, fmax=800.0, threshold=0.12) -> float:
+    """YIN (FFT-автокорреляция) — частота основного тона кадра, 0 если без голоса."""
+    x = np.asarray(frame, dtype=np.float64)
+    if x.size < 64 or np.max(np.abs(x)) < 80:
+        return 0.0
+    x = x - x.mean()
+    n = len(x)
+    tau_min = max(2, int(sr / fmax))
+    tau_max = min(int(sr / fmin), n // 2 - 2)
+    if tau_max <= tau_min + 2:
+        return 0.0
+    nfft = 1 << (2 * n - 1).bit_length()
+    fx = np.fft.rfft(x, nfft)
+    r = np.fft.irfft(fx * np.conj(fx), nfft)[:n]
+    energy = np.cumsum(x * x)
+    taus = np.arange(1, tau_max + 1)
+    d = np.empty(tau_max + 1, dtype=np.float64)
+    d[0] = 0.0
+    d[1:] = energy[n - taus - 1] + energy[n - 1] - energy[taus - 1] - 2.0 * r[1:tau_max + 1]
+    cum = np.cumsum(d)
+    cmnd = np.ones_like(d)
+    cmnd[1:] = d[1:] * taus / (cum[1:] + 1e-12)
+    region = cmnd[tau_min:tau_max]
+    below = np.where(region < threshold)[0]
+    if below.size:
+        tau = tau_min + int(below[0])
+        while tau + 1 < tau_max and cmnd[tau + 1] < cmnd[tau]:
+            tau += 1
+    else:
+        tau = tau_min + int(np.argmin(region))
+        if cmnd[tau] > 0.4:
+            return 0.0
+    if 1 <= tau < len(cmnd) - 1:
+        a, b, c = cmnd[tau - 1], cmnd[tau], cmnd[tau + 1]
+        den = a - 2 * b + c
+        if abs(den) > 1e-12:
+            tau = tau + (a - c) / (2 * den)
+    if tau <= 0:
+        return 0.0
+    return float(sr / tau)
+
+
+def _snap_hz(f0, root_hz=None, scale=None) -> float:
+    """Ближайшая ступень лада (или хроматика). Без портаменто — мгновенный скачок."""
+    if f0 <= 0:
+        return 0.0
+    if root_hz is None or scale is None:
+        midi = 69 + 12 * math.log2(f0 / 440.0)
+        return 440.0 * (2 ** ((round(midi) - 69) / 12.0))
+    best, best_d = f0, 99.0
+    for k in range(-3, 8):
+        for deg in scale:
+            freq = root_hz * (2 ** (k + deg / 12.0))
+            if 60 <= freq <= 1400:
+                d = abs(math.log2(freq / f0))
+                if d < best_d:
+                    best, best_d = freq, d
+    return float(best)
+
+
+def _psola(x, sr, f0, hop, target) -> np.ndarray:
+    """TD-PSOLA: высота по target, длительность как у исходника. 0 в f0 — без голоса, копируем."""
+    x = np.asarray(x, dtype=np.float64)
+    n = len(x)
+    marks = []
+    t = 0.0
+    while t < n - 1:
+        i = min(int(t / hop), len(f0) - 1)
+        f = f0[i]
+        period = (sr / f) if f >= 60 else hop
+        marks.append(int(round(t)))
+        t += period
+        if period < 2:
+            break
+    if not marks:
+        return x.copy()
+    marks = np.asarray(marks, dtype=np.int64)
+    y = np.zeros(n + 8192, dtype=np.float64)
+    t = 0.0
+    safety = 0
+    limit = n * 8 + 16
+    while t < n - 1 and safety < limit:
+        safety += 1
+        i = min(int(t / hop), len(target) - 1)
+        tf = target[i]
+        f = f0[i]
+        if f < 60 or tf < 60:
+            t += hop
+            continue
+        am = int(marks[np.argmin(np.abs(marks - t))])
+        half = int(max(16, round(sr / f)))
+        a0, a1 = am - half, am + half
+        grain = np.zeros(a1 - a0, dtype=np.float64)
+        src0, src1 = max(0, a0), min(n, a1)
+        grain[src0 - a0: src1 - a0] = x[src0:src1]
+        grain *= np.hanning(len(grain))
+        s0 = int(round(t)) - half
+        d0 = max(0, s0)
+        d1 = min(len(y), s0 + len(grain))
+        g0 = d0 - s0
+        if d1 > d0:
+            y[d0:d1] += grain[g0:g0 + (d1 - d0)]
+        step = sr / tf
+        if step < 2:
+            break
+        t += step
+    y = y[:n]
+    voicemask = np.zeros(n, dtype=np.float64)
+    for i, f in enumerate(f0):
+        if f >= 60:
+            a = i * hop
+            voicemask[a:min(n, a + hop)] = 1.0
+    kern = np.hanning(max(3, hop * 2 + 1))
+    kern /= kern.sum()
+    voicemask = np.convolve(voicemask, kern, mode="same")
+    voicemask = np.clip(voicemask, 0.0, 1.0)
+    return y * voicemask + x * (1.0 - voicemask)
+
+
+def _fx_autotune(seg: AudioSegment, key=None) -> AudioSegment:
+    """Жёсткий автотюн в стиле Cher «Believe»: детекция YIN, квантование в лад, PSOLA."""
+    sr = int(seg.frame_rate or SAMPLE_RATE)
+    x = _to_float(seg)
+    hop = max(64, int(round(sr * 0.010)))
+    win = max(hop * 2, int(round(sr * 0.046)))
+    n = len(x)
+    n_frames = max(1, int(math.ceil(n / hop)))
+    pad = np.pad(x, (win // 2, win))
+    f0 = np.empty(n_frames, dtype=np.float64)
+    for i in range(n_frames):
+        start = i * hop
+        frame = pad[start:start + win]
+        if len(frame) < win:
+            frame = np.pad(frame, (0, win - len(frame)))
+        f0[i] = _yin_f0(frame, sr)
+    root = scale = None
+    if key and len(key) >= 2 and key[0] and key[1] is not None:
+        root, scale = float(key[0]), tuple(key[1])
+    target = np.array([_snap_hz(f, root, scale) for f in f0], dtype=np.float64)
+    y = _psola(x, sr, f0, hop, target)
+    return _from_float(y, sr)
+
+
+def apply_voice_effect(seg: AudioSegment, code: str, key=None) -> AudioSegment:
+    """Накладывает эффект. 'n' / неизвестный код — без изменений. Моно, 44.1 кГц.
+
+    key=(root_hz, scale) — тональность бита для автотюна; иначе хроматика.
+    """
     seg = seg.set_channels(1).set_frame_rate(SAMPLE_RATE).set_sample_width(2)
     if code == "r":
         seg = _fx_robot(seg)
@@ -238,6 +385,8 @@ def apply_voice_effect(seg: AudioSegment, code: str) -> AudioSegment:
         seg = _fx_baby(seg)
     elif code == "d":
         seg = _fx_demon(seg)
+    elif code == "a":
+        seg = _fx_autotune(seg, key=key)
     if seg.max_dBFS > -1.0:
         seg = seg.apply_gain(-1.0 - seg.max_dBFS)
     return seg.set_channels(1).set_frame_rate(SAMPLE_RATE).set_sample_width(2)

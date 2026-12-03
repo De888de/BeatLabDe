@@ -665,13 +665,23 @@ def _render_bars_stems(style: str, plan: dict, bars: int, bar_ms_f: float, step_
     return stems
 
 
-def render_stems(style: str, bpm: int, duration_sec: int, seed: int, key=None) -> dict:
+def plan_key(style: str, seed: int):
+    """Тональность бита по seed: (root_hz, scale, scale_name). Те же броски, что в генерации."""
+    if style not in STYLE_SCALES:
+        raise ValueError(f"Неизвестный стиль: {style}")
+    rng = random.Random(int(seed))
+    plan = _make_plan(style, rng, bars=8, duration_sec=8)
+    return float(plan["root_hz"]), tuple(plan["scale"]), plan["scale_name"]
+
+
+def render_stems(style: str, bpm: int, duration_sec: int, seed: int, key=None, duration_ms: int = None) -> dict:
     """Рендерит бит по seed в раздельные дорожки (воспроизводимо, без хранения WAV).
 
     Возвращает dict:
-      drums, bass (без сайдчейна), extra (шейкер/стаб), ambient — AudioSegment длиной ровно duration_sec;
+      drums, bass (без сайдчейна), extra (шейкер/стаб), ambient — AudioSegment длиной ровно duration_ms;
       kick_times — моменты ударов кика (мс); meta — параметры (тональность, структура, такт и т.д.).
     key=(root_hz, scale) — принудительно задать тональность (для микса с другим битом).
+    duration_ms, если задан, имеет приоритет над duration_sec (нужен для точной длины).
     """
     if style not in KICK_POOLS:
         raise ValueError(f"Неизвестный стиль: {style}")
@@ -679,7 +689,11 @@ def render_stems(style: str, bpm: int, duration_sec: int, seed: int, key=None) -
         raise ValueError("BPM должен быть положительным")
     rng = random.Random(int(seed))
 
-    duration_ms = int(duration_sec * 1000)
+    if duration_ms is None:
+        duration_ms = int(duration_sec * 1000)
+    else:
+        duration_ms = int(duration_ms)
+    duration_sec = max(1, int(math.ceil(duration_ms / 1000)))
     beat_ms = 60000 / bpm
     bar_ms_f = beat_ms * 4
     step_ms = beat_ms / 4
