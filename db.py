@@ -6,7 +6,11 @@ from config import FREE_DAILY_LIMIT, PASS_DURATION_DAYS, ADMIN_IDS
 
 DB_PATH = "beat_lab_de.db"
 
-# Колонки истории, добавленные позже (для пульта). Старые базы дополняются через ALTER TABLE.
+# Колонки, добавленные позже. Старые базы дополняются через ALTER TABLE.
+USER_EXTRA_COLUMNS = {
+    "mixer_free_used": "INTEGER DEFAULT 0",  # одноразовая бесплатная попытка пульта (микс/дорожка/голос)
+}
+
 TRACK_EXTRA_COLUMNS = {
     "title": "TEXT",
     "seed": "INTEGER",
@@ -16,13 +20,21 @@ TRACK_EXTRA_COLUMNS = {
     "meta": "TEXT",       # JSON-рецепт (для микса/дорожек/лупа)
 }
 
-async def _migrate_tracks(db):
+async def _migrate_table(db, table: str, columns: dict):
     """Безопасная миграция: добавляет недостающие колонки, существующие данные не трогает."""
-    async with db.execute("PRAGMA table_info(tracks)") as cur:
+    async with db.execute(f"PRAGMA table_info({table})") as cur:
         existing = {row[1] for row in await cur.fetchall()}
-    for name, col_type in TRACK_EXTRA_COLUMNS.items():
+    for name, col_type in columns.items():
         if name not in existing:
-            await db.execute(f"ALTER TABLE tracks ADD COLUMN {name} {col_type}")
+            await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
+
+
+async def _migrate_tracks(db):
+    await _migrate_table(db, "tracks", TRACK_EXTRA_COLUMNS)
+
+
+async def _migrate_users(db):
+    await _migrate_table(db, "users", USER_EXTRA_COLUMNS)
 
 async def init_db():
     async with aiosqlite.connect(DB_PATH) as db:
@@ -32,7 +44,8 @@ async def init_db():
                 username TEXT,
                 is_subscribed INTEGER DEFAULT 0,
                 subscription_until TEXT,
-                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                mixer_free_used INTEGER DEFAULT 0
             )
         """)
         await db.execute("""
@@ -51,6 +64,7 @@ async def init_db():
                 meta TEXT
             )
         """)
+        await _migrate_users(db)
         await _migrate_tracks(db)
         await db.execute("CREATE INDEX IF NOT EXISTS idx_tracks_user ON tracks (user_id, id)")
         await db.execute("""
@@ -71,8 +85,67 @@ async def get_or_create_user(tg_id: int, username: str = None):
         )
         await db.commit()
 
+async def has_active_pass(tg_id: int) -> bool:
+    """True, если у пользователя действует Beat Lab De Pass (подписка не истекла)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT is_subscribed, subscription_until FROM users WHERE tg_id=?",
+            (tg_id,),
+        ) as cur:
+            user = await cur.fetchone()
+    if not user or not user[0] or not user[1]:
+        return False
+    try:
+        return datetime.fromisoformat(user[1]) > datetime.now()
+    except ValueError:
+        return False
+
+
+async def mixer_access(tg_id: int) -> str:
+    """Доступ к платным действиям пульта (микс, дорожка, голос): 'admin' | 'pass' | 'trial' | 'locked'."""
+    if tg_id in ADMIN_IDS:
+        return "admin"
+    if await has_active_pass(tg_id):
+        return "pass"
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            "SELECT mixer_free_used FROM users WHERE tg_id=?", (tg_id,)
+        ) as cur:
+            row = await cur.fetchone()
+    used = bool(row and row[0])
+    return "locked" if used else "trial"
+
+
+async def reserve_mixer_trial(tg_id: int) -> bool:
+    """Атомарно занимает бесплатную попытку пульта у свободного пользователя.
+
+    Админ и Pass всегда True, колонку не трогаем. False, если попытка уже использована.
+    Вызывать в начале платного действия; при ошибке - release_mixer_trial.
+    """
+    if tg_id in ADMIN_IDS or await has_active_pass(tg_id):
+        return True
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "UPDATE users SET mixer_free_used=1 WHERE tg_id=? AND COALESCE(mixer_free_used, 0)=0",
+            (tg_id,),
+        )
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def release_mixer_trial(tg_id: int):
+    """Отменяет занятие попытки, если действие не удалось. Админ и Pass - пустая операция."""
+    if tg_id in ADMIN_IDS or await has_active_pass(tg_id):
+        return
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET mixer_free_used=0 WHERE tg_id=?", (tg_id,))
+        await db.commit()
+
+
 async def check_daily_limit(tg_id: int):
     if tg_id in ADMIN_IDS:
+        return True, -1
+    if await has_active_pass(tg_id):
         return True, -1
     today = date.today().isoformat()
     async with aiosqlite.connect(DB_PATH) as db:
@@ -82,25 +155,9 @@ async def check_daily_limit(tg_id: int):
         ) as cur:
             row = await cur.fetchone()
         count = row[0] if row else 0
-
-        async with db.execute(
-            "SELECT is_subscribed, subscription_until FROM users WHERE tg_id=?",
-            (tg_id,)
-        ) as cur:
-            user = await cur.fetchone()
-
-    is_sub = False
-    if user and user[0] and user[1]:
-        try:
-            is_sub = datetime.fromisoformat(user[1]) > datetime.now()
-        except ValueError:
-            is_sub = False
-
-    if is_sub:
-        return True, -1
-
     remaining = FREE_DAILY_LIMIT - count
     return remaining > 0, max(0, remaining)
+
 
 async def increment_daily_count(tg_id: int):
     today = date.today().isoformat()

@@ -1,7 +1,8 @@
 """🎚 Пульт: история битов, луп, микс двух битов, новая дорожка, удаление.
 
-Лимиты: микс, новая дорожка и голос считаются генерацией (дневной лимит, админы и Pass — безлимит);
-открытие трека из истории и луп бесплатны. Все запросы фильтруются по владельцу трека.
+Лимиты: микс, новая дорожка и голос — платные действия пульта (одна бесплатная попытка навсегда,
+затем нужен Pass; админ — без ограничений). Каждое такое действие также считается генерацией
+(дневной лимит; админы и Pass — безлимит). Открытие трека из истории и луп бесплатны всегда. Все запросы фильтруются по владельцу трека.
 callback_data использует id записей истории и укладывается в 64 байта.
 """
 import asyncio
@@ -26,10 +27,12 @@ from audio.voice import MAX_VOICE_SEC, VoiceError, mix_voice
 from audio.titles import sanitize_filename
 from db import (
     check_daily_limit, count_mixable, count_tracks, delete_track, get_or_create_user, get_track,
-    increment_daily_count, list_mixable, list_tracks, save_track,
+    increment_daily_count, list_mixable, list_tracks, mixer_access, release_mixer_trial,
+    reserve_mixer_trial, save_track,
 )
 from handlers.common import (
-    beat_caption, buy_pass_menu, main_menu, notify_limit_reached, show_screen, track_file_path,
+    MIXER_LOCKED_TEXT, MIXER_STATUS, beat_caption, buy_pass_menu, main_menu,
+    notify_limit_reached, notify_mixer_locked, show_screen, track_file_path,
 )
 
 router = Router()
@@ -211,15 +214,46 @@ async def _render_to_ogg(render_fn, title: str, dest_path: str, seed=None):
         await asyncio.to_thread(wav_to_ogg, wav, dest_path, title, seed=seed)
 
 
-async def _check_generation_allowed(callback: CallbackQuery):
-    """Лимит для платных операций (микс, новая дорожка). Возвращает remaining или None, если нельзя."""
+async def _gate_paid(callback: CallbackQuery):
+    """Доступ к платным действиям пульта (микс/дорожка/голос) и дневной лимит.
+
+    Возвращает remaining дневного лимита или None, если нельзя. Попытку не занимает.
+    """
     tg_id = callback.from_user.id
     await get_or_create_user(tg_id, callback.from_user.username)
+    if await mixer_access(tg_id) == "locked":
+        await notify_mixer_locked(callback)
+        return None
     can_gen, remaining = await check_daily_limit(tg_id)
     if not can_gen:
         await notify_limit_reached(callback)
         return None
     return remaining
+
+
+async def _gate_paid_message(message: Message):
+    """То же, что _gate_paid, для входящего голосового/аудио."""
+    tg_id = message.from_user.id
+    await get_or_create_user(tg_id, message.from_user.username)
+    if await mixer_access(tg_id) == "locked":
+        await message.answer(MIXER_LOCKED_TEXT, reply_markup=buy_pass_menu(), parse_mode="Markdown")
+        return None
+    can_gen, remaining = await check_daily_limit(tg_id)
+    if not can_gen:
+        await message.answer(
+            "⛔ Дневной лимит исчерпан (3 трека).\nКупите **Beat Lab De Pass** за 250 ⭐:",
+            reply_markup=buy_pass_menu(), parse_mode="Markdown",
+        )
+        return None
+    return remaining
+
+
+async def _claim_trial(uid: int, on_locked):
+    """Занимает бесплатную попытку (админ/Pass без изменений). False, если уже использована."""
+    if await reserve_mixer_trial(uid):
+        return True
+    await on_locked()
+    return False
 
 
 async def _last_track_notice(callback: CallbackQuery, remaining: int):
@@ -247,8 +281,9 @@ async def show_history(callback: CallbackQuery, page: int = 0, header: str = Non
     total = await count_tracks(uid)
     pages = max(1, math.ceil(total / PAGE_SIZE))
     page = max(0, min(page, pages - 1))
+    status = MIXER_STATUS[await mixer_access(uid)]
     if total == 0:
-        text = "🎚 **Пульт**\nИстория пуста. Создай первый бит — он появится здесь."
+        text = f"🎚 **Пульт**\n{status}\nИстория пуста. Создай первый бит — он появится здесь."
         markup = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🎛 Создать бит", callback_data="choose_style")],
             [InlineKeyboardButton(text="⬅️ Меню", callback_data="main_menu")],
@@ -256,8 +291,8 @@ async def show_history(callback: CallbackQuery, page: int = 0, header: str = Non
     else:
         tracks = await list_tracks(uid, PAGE_SIZE, page * PAGE_SIZE)
         text = (
-            "🎚 **Пульт**\n"
-            f"История битов: {total}. Выбери трек — луп, микс, новая дорожка.\n"
+            f"🎚 **Пульт**\n{status}\n"
+            f"История битов: {total}. Выбери трек — луп бесплатно; микс, дорожка и голос — попытка или Pass.\n"
             f"Страница {page + 1} из {pages}"
         )
         rows = [[InlineKeyboardButton(text=track_label(t), callback_data=f"mx_o_{t['id']}")] for t in tracks]
@@ -326,6 +361,8 @@ async def mixer_pick_second(callback: CallbackQuery):
     if not a or not can_mix(a):
         await callback.answer("Этот трек нельзя миксовать", show_alert=True)
         return
+    if await _gate_paid(callback) is None:
+        return
     total = await count_mixable(uid, a_id)
     back = [InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0")]
     if total == 0:
@@ -364,6 +401,8 @@ async def mixer_pick_mode(callback: CallbackQuery):
     if not a or not b or not can_mix(a) or not can_mix(b) or a_id == b_id:
         await callback.answer("Эти треки нельзя смешать", show_alert=True)
         return
+    if await _gate_paid(callback) is None:
+        return
     lines = "\n".join(f"• {MIX_MODES[m][0]} — {MIX_MODES[m][1]}" for m in ("d", "x", "o"))
     rows = [[InlineKeyboardButton(text=MIX_MODES[m][0], callback_data=f"mx_r_{a_id}_{b_id}_{m}")]
             for m in ("d", "x", "o")]
@@ -391,8 +430,10 @@ async def mixer_run_mix(callback: CallbackQuery):
         await callback.answer("Эти треки нельзя смешать", show_alert=True)
         return
 
-    remaining = await _check_generation_allowed(callback)
+    remaining = await _gate_paid(callback)
     if remaining is None:
+        return
+    if not await _claim_trial(uid, lambda: notify_mixer_locked(callback)):
         return
 
     title = mix_title(a["title"], b["title"])
@@ -427,6 +468,7 @@ async def mixer_run_mix(callback: CallbackQuery):
         )
         await _last_track_notice(callback, remaining)
     except Exception as e:
+        await release_mixer_trial(uid)
         await callback.message.answer(f"❌ Ошибка микса: {str(e)}", reply_markup=main_menu())
 
 
@@ -438,6 +480,8 @@ async def mixer_pick_layer(callback: CallbackQuery):
     track = await get_track(ids[0], callback.from_user.id) if ids else None
     if not track or not can_layer(track):
         await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
+        return
+    if await _gate_paid(callback) is None:
         return
     rows = [[InlineKeyboardButton(text=LAYER_BUTTONS[k], callback_data=f"mx_y_{track['id']}_{k}")]
             for k in LAYER_KINDS]
@@ -464,8 +508,10 @@ async def mixer_run_layer(callback: CallbackQuery):
         await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
         return
 
-    remaining = await _check_generation_allowed(callback)
+    remaining = await _gate_paid(callback)
     if remaining is None:
+        return
+    if not await _claim_trial(uid, lambda: notify_mixer_locked(callback)):
         return
 
     if track["kind"] == "layer":
@@ -510,6 +556,7 @@ async def mixer_run_layer(callback: CallbackQuery):
         )
         await _last_track_notice(callback, remaining)
     except Exception as e:
+        await release_mixer_trial(uid)
         await callback.message.answer(f"❌ Ошибка дорожки: {str(e)}", reply_markup=main_menu())
 
 
@@ -540,8 +587,9 @@ async def mixer_voice_start(callback: CallbackQuery):
     if not track or not can_voice(track):
         await callback.answer("На этот трек нельзя записать голос", show_alert=True)
         return
-    # лимит проверяем заранее, чтобы пользователь не записывал зря; списывается после результата
-    if await _check_generation_allowed(callback) is None:
+    # доступ и дневной лимит проверяем заранее, чтобы пользователь не записывал зря;
+    # бесплатная попытка списывается только после успешного сведения
+    if await _gate_paid(callback) is None:
         return
     VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
     await callback.message.answer(
@@ -590,15 +638,14 @@ async def mixer_voice_receive(message: Message):
                              reply_markup=_voice_cancel_menu())
         return
 
-    # лимит ещё раз (мог закончиться, пока шла запись)
-    await get_or_create_user(uid, message.from_user.username)
-    can_gen, remaining = await check_daily_limit(uid)
-    if not can_gen:
+    # доступ и лимит ещё раз (попытка могла уйти, пока шла запись)
+    remaining = await _gate_paid_message(message)
+    if remaining is None:
         VOICE_PENDING.pop(uid, None)
-        await message.answer(
-            "⛔ Дневной лимит исчерпан (3 трека).\nКупите **Beat Lab De Pass** за 250 ⭐:",
-            reply_markup=buy_pass_menu(), parse_mode="Markdown",
-        )
+        return
+    if not await reserve_mixer_trial(uid):
+        VOICE_PENDING.pop(uid, None)
+        await message.answer(MIXER_LOCKED_TEXT, reply_markup=buy_pass_menu(), parse_mode="Markdown")
         return
 
     VOICE_PENDING.pop(uid, None)       # дальше повторные файлы игнорируются, пока идёт сведение
@@ -646,10 +693,12 @@ async def mixer_voice_receive(message: Message):
                 reply_markup=buy_pass_menu(),
             )
     except VoiceError as e:
-        # запись не подошла — лимит не списываем, ждём другую
+        # запись не подошла — попытку и лимит не списываем, ждём другую
+        await release_mixer_trial(uid)
         VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
         await message.answer(f"⚠️ {e}", reply_markup=_voice_cancel_menu())
     except Exception as e:
+        await release_mixer_trial(uid)
         await message.answer(f"❌ Ошибка сведения голоса: {str(e)}", reply_markup=main_menu())
 
 

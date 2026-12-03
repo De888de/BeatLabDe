@@ -20,6 +20,19 @@ def buy_pass_menu():
     ])
 
 
+MIXER_LOCKED_TEXT = (
+    "🔒 Пульт доступен по подписке Beat Lab De Pass\n\n"
+    "Микс, новая дорожка и голос — в Pass. История и луп остаются бесплатными."
+)
+
+MIXER_STATUS = {
+    "admin": "♾ Админ",
+    "pass": "⭐ Pass активен",
+    "trial": "🎁 Бесплатная попытка: 1",
+    "locked": "🔒 Нужен Pass",
+}
+
+
 def _bars_ru(n: int) -> str:
     if 11 <= n % 100 <= 14:
         word = "тактов"
@@ -64,6 +77,11 @@ async def notify_limit_reached(callback: CallbackQuery):
         "Купите **Beat Lab De Pass** за 250 ⭐:",
         buy_pass_menu(),
     )
+    await callback.answer()
+
+
+async def notify_mixer_locked(callback: CallbackQuery):
+    await show_screen(callback, MIXER_LOCKED_TEXT, buy_pass_menu())
     await callback.answer()
 
 

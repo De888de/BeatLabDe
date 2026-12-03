@@ -199,6 +199,7 @@ async def test_db_migration(tmp):
     path = os.path.join(tmp, "old.db")
     con = sqlite3.connect(path)
     con.executescript(OLD_SCHEMA)
+    con.execute("INSERT INTO users (tg_id, username) VALUES (7, 'oldie')")
     con.execute("INSERT INTO tracks (user_id, style, bpm, file_path) VALUES (7, 'techno', 128, 'tracks/old1.ogg')")
     con.execute("INSERT INTO tracks (user_id, style, bpm, file_path) VALUES (7, 'house', 124, 'tracks/old2.ogg')")
     con.commit()
@@ -209,10 +210,13 @@ async def test_db_migration(tmp):
     await db.init_db()  # повторный запуск безопасен
     con = sqlite3.connect(path)
     cols = {r[1] for r in con.execute("PRAGMA table_info(tracks)")}
+    user_cols = {r[1] for r in con.execute("PRAGMA table_info(users)")}
     count = con.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+    used = con.execute("SELECT mixer_free_used FROM users WHERE tg_id=7").fetchone()
     con.close()
     new_cols = {"title", "seed", "duration", "kind", "parent_id", "meta"}
     check(not (new_cols & cols_before) and new_cols <= cols, "ALTER TABLE added columns", str(sorted(new_cols)))
+    check("mixer_free_used" in user_cols and used == (0,), "ALTER TABLE users added mixer_free_used=0 for old users")
     check(count == 2, "old rows preserved", f"{count} rows")
     old = await db.get_track(1, 7)
     check(old and old["kind"] == "beat" and old["seed"] is None and old["title"] == "Трек #1"
@@ -229,6 +233,47 @@ async def test_db_migration(tmp):
                               kind="layer", parent_id=None, meta={"a": 1})
     t = await db.get_track(tid, 1)
     check(t["meta"] == {"a": 1} and t["kind"] == "layer" and t["seed"] == 5, "fresh DB save/get with meta")
+
+
+async def test_mixer_access(tmp):
+    print("\n== Доступ к пульту (попытка, Pass, админ) ==")
+    db.DB_PATH = os.path.join(tmp, "access.db")
+    await db.init_db()
+    F, P, A = 10, 20, 30
+    await db.get_or_create_user(F, "free")
+    await db.get_or_create_user(P, "pass")
+    await db.get_or_create_user(A, "admin")
+    check(await db.mixer_access(F) == "trial", "new free user has trial")
+    check(await db.reserve_mixer_trial(F) and not await db.reserve_mixer_trial(F),
+          "reserve is atomic: second claim fails")
+    check(await db.mixer_access(F) == "locked", "reserved trial -> locked")
+    await db.release_mixer_trial(F)
+    check(await db.mixer_access(F) == "trial" and await db.reserve_mixer_trial(F),
+          "release restores the trial")
+    await db.release_mixer_trial(F)
+
+    await db.activate_subscription(P)
+    check(await db.mixer_access(P) == "pass", "active Pass -> pass")
+    check(await db.reserve_mixer_trial(P) and await db.reserve_mixer_trial(P),
+          "Pass can reserve many times without consuming trial")
+    check(await db.mixer_access(P) == "pass", "Pass reserve does not set mixer_free_used")
+    # истёкший Pass: снова trial, если попытка не использована
+    import sqlite3 as _sql
+    con = _sql.connect(db.DB_PATH)
+    con.execute("UPDATE users SET subscription_until='2000-01-01T00:00:00' WHERE tg_id=?", (P,))
+    con.commit(); con.close()
+    check(not await db.has_active_pass(P) and await db.mixer_access(P) == "trial",
+          "expired Pass without used trial -> trial")
+
+    db.ADMIN_IDS.add(A)
+    check(await db.mixer_access(A) == "admin", "admin access")
+    check(await db.reserve_mixer_trial(A) and await db.reserve_mixer_trial(A), "admin reserve always ok")
+    con = _sql.connect(db.DB_PATH)
+    used = con.execute("SELECT mixer_free_used FROM users WHERE tg_id=?", (A,)).fetchone()[0]
+    con.close()
+    check(not used, "admin reserve does not set mixer_free_used")
+    db.ADMIN_IDS.discard(A)
+    check(await db.mixer_access(A) == "trial", "removing admin without used trial -> trial")
 
 
 async def test_db_listing(tmp):
@@ -488,45 +533,111 @@ async def test_handlers(tmp):
         check({f"mx_r_{a_id}_{b_id}_{m}" for m in "dxo"} <= set(datas), "pick mode: three modes")
         cb = await run(mx.mixer_run_mix, f"mx_r_{a_id}_{other_id}_d", U)
         check(cb.alerts, "mix with someone else's track denied")
+        # шапка пульта: бесплатная попытка
+        cb = await run(mx.mixer_list, "mx_l_0", U)
+        check("🎁 Бесплатная попытка: 1" in cb.message.log[-1][1], "panel header: trial available")
+
+        # бесплатная попытка: первый микс проходит и списывает попытку + 1 генерацию
+        before = await db.count_tracks(U)
+        allowed0, rem0 = await db.check_daily_limit(U)
+        cb = await run(mx.mixer_run_mix, f"mx_r_{a_id}_{b_id}_d", U)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        check(len(audio) == 1 and " × " in audio[0][1]["title"] and "Δ Delta Lab" in audio[0][1]["caption"],
+              "free trial mix delivered with title 'A × B' and authorship", audio[0][1]["title"] if audio else "")
+        check(await db.count_tracks(U) == before + 1, "trial mix saved to history")
+        check(await db.mixer_access(U) == "locked", "successful mix consumes the free trial")
+        allowed, remaining = await db.check_daily_limit(U)
+        check(allowed and remaining == rem0 - 1, "trial mix counts as one daily generation", f"remaining={remaining}")
+
+        # шапка и повторные платные действия блокируются с кнопкой покупки
+        cb = await run(mx.mixer_list, "mx_l_0", U)
+        check("🔒 Нужен Pass" in cb.message.log[-1][1], "panel header: locked after trial")
+        locked_msg = "🔒 Пульт доступен по подписке Beat Lab De Pass"
+        for handler, data, label in (
+            (mx.mixer_pick_second, f"mx_b_{a_id}_0", "Миксовать"),
+            (mx.mixer_pick_mode, f"mx_m_{a_id}_{b_id}", "режим микса"),
+            (mx.mixer_run_mix, f"mx_r_{a_id}_{b_id}_x", "запуск микса"),
+            (mx.mixer_pick_layer, f"mx_lay_{a_id}", "Новая дорожка"),
+            (mx.mixer_run_layer, f"mx_y_{a_id}_pad", "запуск дорожки"),
+            (mx.mixer_voice_start, f"mx_v_{a_id}", "Голос"),
+        ):
+            cb = await run(handler, data, U)
+            text = cb.message.log[-1][1] if cb.message.log else ""
+            markup = cb.message.log[-1][2] if cb.message.log else None
+            datas = all_callback_data(markup) if markup else []
+            check(locked_msg in text and "buy_pass" in datas and not [e for e in cb.message.log if e[0] == "audio"],
+                  f"trial used blocks {label} with Pass prompt")
+        check(await db.count_tracks(U) == before + 1, "blocked actions do not create tracks")
+        cb = await run(mx.mixer_open, f"mx_o_{a_id}", U)
+        check(cb.message.log[-1][0] == "audio", "opening history stays free after trial is used")
+
+        # дневной лимит у пользователя с неиспользованной попыткой: блокирует, попытку не тратит
+        D = 777
+        await db.get_or_create_user(D)
+        d_a = await db.save_track(D, "house", 124, f"tracks/{U}_Тихая ночь_1001.ogg",
+                                  title="Тихая ночь", seed=1001, duration=8, kind="beat")
+        d_b = await db.save_track(D, "techno", 128, f"tracks/{U}_Стальной ритм_1002.ogg",
+                                  title="Стальной ритм", seed=1002, duration=8, kind="beat")
+        for _ in range(3):
+            await db.increment_daily_count(D)
+        cb = await run(mx.mixer_run_mix, f"mx_r_{d_a}_{d_b}_d", D)
+        text = cb.message.log[-1][1]
+        check("лимит" in text and locked_msg not in text and await db.mixer_access(D) == "trial",
+              "daily limit blocks trial mix, trial not consumed")
+
+        # ошибка сведения и отмена голоса не тратят попытку
+        E = 778
+        await db.get_or_create_user(E)
+        e_id = await db.save_track(E, "house", 124, f"tracks/{U}_Тихая ночь_1001.ogg",
+                                   title="Тихая ночь", seed=1001, duration=8, kind="beat")
+        real_mix = mx.mix_beats
+        mx.mix_beats = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+        e_b = await db.save_track(E, "techno", 128, f"tracks/{U}_Стальной ритм_1002.ogg",
+                                  title="Стальной ритм", seed=1002, duration=8, kind="beat")
+        cb = await run(mx.mixer_run_mix, f"mx_r_{e_id}_{e_b}_d", E)
+        mx.mix_beats = real_mix
+        err = " ".join(str(e[1]) for e in cb.message.log)
+        check("Ошибка микса" in err and await db.mixer_access(E) == "trial",
+              "mix error does not consume the free trial")
+        cb = await run(mx.mixer_voice_start, f"mx_v_{e_id}", E, audio_message=True)
+        check(E in mx.VOICE_PENDING and await db.mixer_access(E) == "trial", "voice start does not consume trial")
+        cb = await run(mx.mixer_voice_cancel, "mx_vc", E)
+        check(E not in mx.VOICE_PENDING and await db.mixer_access(E) == "trial", "cancel does not consume trial")
+
+        # Pass: безлимит, шапка, все три режима микса
+        await db.activate_subscription(U)
+        check(await db.mixer_access(U) == "pass", "Pass unlocks mixer after trial is used")
+        cb = await run(mx.mixer_list, "mx_l_0", U)
+        check("⭐ Pass активен" in cb.message.log[-1][1], "panel header: Pass active")
         before = await db.count_tracks(U)
         for mode in "dxo":
             cb = await run(mx.mixer_run_mix, f"mx_r_{a_id}_{b_id}_{mode}", U)
             audio = [e for e in cb.message.log if e[0] == "audio"]
             check(len(audio) == 1 and " × " in audio[0][1]["title"] and "Δ Delta Lab" in audio[0][1]["caption"],
-                  f"mix {mode}: audio delivered with title 'A × B' and authorship", audio[0][1]["title"] if audio else "")
-        check(await db.count_tracks(U) == before + 3, "mixes saved to history")
-        allowed, remaining = await db.check_daily_limit(U)
-        check(not allowed and remaining == 0, "mixes count toward daily limit (3 used)", f"remaining={remaining}")
+                  f"pass mix {mode}: audio delivered with title 'A × B' and authorship",
+                  audio[0][1]["title"] if audio else "")
+        check(await db.count_tracks(U) == before + 3, "pass mixes saved to history")
 
-        # лимит исчерпан -> миксы и дорожки блокируются, луп/открытие бесплатны
-        cb = await run(mx.mixer_run_mix, f"mx_r_{a_id}_{b_id}_d", U)
-        text = cb.message.log[-1][1]
-        check("лимит" in text and not [e for e in cb.message.log if e[0] == "audio"], "limit reached blocks mix")
-        cb = await run(mx.mixer_run_layer, f"mx_y_{a_id}_pad", U)
-        check("лимит" in cb.message.log[-1][1] and await db.count_tracks(U) == before + 3,
-              "limit reached blocks new layer")
-        cb = await run(mx.mixer_open, f"mx_o_{a_id}", U)
-        check(cb.message.log[-1][0] == "audio", "opening history stays free at limit")
-
-        # админ — без лимита (подменяем ADMIN_IDS как в db)
+        # админ — без лимита и без Pass (подменяем ADMIN_IDS как в db)
         db.ADMIN_IDS.add(U)
+        check(await db.mixer_access(U) == "admin", "admin status wins over Pass")
+        cb = await run(mx.mixer_list, "mx_l_0", U)
+        check("♾ Админ" in cb.message.log[-1][1], "panel header: admin")
         cb = await run(mx.mixer_run_layer, f"mx_y_{a_id}_pad", U)
         audio = [e for e in cb.message.log if e[0] == "audio"]
-        check(len(audio) == 1, "admin bypasses daily limit for layers")
+        check(len(audio) == 1, "admin bypasses daily limit and trial for layers")
         db.ADMIN_IDS.discard(U)
 
-        # дорожка на дорожку
+        # дорожка на дорожку (у U теперь Pass)
         layer_row = (await db.list_tracks(U, 1, 0))[0]
         check(layer_row["kind"] == "layer" and layer_row["title"].endswith(" + Пэд"), "layer saved: title '<title> + Пэд'",
               layer_row["title"])
-        db.ADMIN_IDS.add(U)
         cb = await run(mx.mixer_pick_layer, f"mx_lay_{layer_row['id']}", U, audio_message=True)
         check(len(all_callback_data(cb.message.log[-1][2])) == len(LAYER_KINDS) + 1, "layer picker has all kinds")
         cb = await run(mx.mixer_run_layer, f"mx_y_{layer_row['id']}_arp", U)
         stacked = (await db.list_tracks(U, 1, 0))[0]
         check(stacked["title"].endswith(" + Пэд + Арп") and len(stacked["meta"]["layers"]) == 2
               and stacked["meta"]["base"]["seed"] == 1001, "layer stacked on layer", stacked["title"])
-        db.ADMIN_IDS.discard(U)
         # открыть слой после удаления файла — пересобирается по рецепту
         os.remove(stacked["file_path"])
         cb = await run(mx.mixer_open, f"mx_o_{stacked['id']}", U)
@@ -674,8 +785,9 @@ async def test_voice_handlers(tmp):
         check("аудиозапись" in m.log[-1][1] and m.bot.downloads == 0, "non-audio document rejected")
         m = FakeVoiceMessage(U, silent_wav, voice=voice_item)
         await mx.mixer_voice_receive(m)
-        check("не слышно" in m.log[-1][1] and U in mx.VOICE_PENDING and (await db.check_daily_limit(U))[1] == remaining_before,
-              "silent recording rejected, pending kept, no generation spent")
+        check("не слышно" in m.log[-1][1] and U in mx.VOICE_PENDING and (await db.check_daily_limit(U))[1] == remaining_before
+              and await db.mixer_access(U) == "trial",
+              "silent recording rejected, pending kept, no generation or trial spent")
 
         # успешный приём голосового
         before = await db.count_tracks(U)
@@ -689,8 +801,16 @@ async def test_voice_handlers(tmp):
         check(await db.count_tracks(U) == before + 1 and row["kind"] == "voice" and row["parent_id"] == beat_id
               and os.path.isfile(row["file_path"]) and row["meta"]["base_id"] == beat_id, "voice saved to history (kind='voice')")
         check((await db.check_daily_limit(U))[1] == remaining_before - 1, "voice counts as one generation")
+        check(await db.mixer_access(U) == "locked", "successful voice consumes the free trial")
         check(U not in mx.VOICE_PENDING and not mx._pending_user(FakeVoiceMessage(U, voice_wav, voice=voice_item)),
               "pending cleared after success")
+        # повторный голос без Pass блокируется
+        mx.VOICE_PENDING[U] = (beat_id, time.time() + 600)
+        m2 = FakeVoiceMessage(U, voice_wav, voice=voice_item)
+        await mx.mixer_voice_receive(m2)
+        check("Пульт доступен по подписке" in m2.log[-1][1] and "buy_pass" in all_callback_data(m2.log[-1][2])
+              and m2.bot.downloads == 0 and U not in mx.VOICE_PENDING,
+              "second voice without Pass blocked at receive with buy prompt")
         out_markup = audio[0][2]
         check({"mx_l_0", "main_menu"} <= set(all_callback_data(out_markup)), "voice result menu: Пульт / Меню")
 
@@ -707,7 +827,8 @@ async def test_voice_handlers(tmp):
         check(cb.message.log[-1][0] == "answer" and "пересобрать" in cb.message.log[-1][1],
               "voice track with deleted file cannot be rebuilt: warning shown")
 
-        # голос на трек с дорожками (аудиофайл mp3), расширение бита
+        # голос на трек с дорожками (аудиофайл mp3), расширение бита — с Pass
+        await db.activate_subscription(U)
         mp3 = os.path.join(work, "long_voice.mp3")
         synth_voice(12).export(mp3, format="mp3")
         mx.VOICE_PENDING[U] = (layer_id, time.time() + 600)
@@ -752,6 +873,7 @@ def main():
         test_stems(tmp)
         test_mix_and_layers(tmp)
         asyncio.run(test_db_migration(tmp))
+        asyncio.run(test_mixer_access(tmp))
         asyncio.run(test_db_listing(tmp))
         asyncio.run(test_handlers(tmp))
         test_voice_audio(tmp)
