@@ -77,7 +77,16 @@ def mix_beats(a: dict, b: dict, mode: str, output_path: str, duration_ms: int = 
 
 
 def add_layers(base: dict, layers, output_path: str):
-    """Бит base + список дорожек layers=[{"kind": ..., "seed": ...}, ...]."""
+    """Бит base + список дорожек layers=[{"kind": ..., "seed": ...}, ...].
+
+    Если base — луп (kind="loop", bars, repeats), дорожки ложатся на весь луп ×N, а не на исходный бит.
+    """
+    if base.get("kind") == "loop":
+        generate_loop_repeats(
+            base["style"], int(base["bpm"]), output_path, int(base["seed"]),
+            int(base.get("repeats") or 1), base.get("bars"), layers=layers,
+        )
+        return output_path
     stems = _stems_for(base)
     extra_parts = [render_layer(l["kind"], stems["meta"], int(l["seed"])) for l in layers]
     out = mix_stems(stems, extra_parts=extra_parts)

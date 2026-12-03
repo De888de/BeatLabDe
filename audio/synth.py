@@ -880,9 +880,30 @@ def repeat_loop(seg: AudioSegment, repeats: int, fade_out_ms: int = FADE_OUT_MS)
     return out.set_frame_rate(SAMPLE_RATE)
 
 
-def generate_loop(style: str, bpm: int, output_path: str, seed: int, bars: int = None):
+def _loop_layer_parts(layers, style, bpm, seed, bars, plan, bar_ms_f, step_ms, loop_ms):
+    """Слои поверх лупа: [(AudioSegment, duck)]. Строятся по тому же плану (тональность, такты),
+    что и сам луп; края слоя сглажены коротким фейдом, чтобы стык повторов не щёлкал."""
+    if not layers:
+        return []
+    from audio.layers import render_layer  # локально: layers импортирует synth
+    meta = {
+        "style": style, "bpm": bpm, "seed": int(seed),
+        "duration_ms": int(math.ceil(loop_ms)),
+        "bars": bars, "bar_ms": bar_ms_f, "step_ms": step_ms,
+        "root_hz": plan["root_hz"], "scale": tuple(plan["scale"]), "scale_name": plan["scale_name"],
+        "structure": list(plan["structure"]), "amb_kind": None, "extra": plan.get("extra"),
+    }
+    parts = []
+    for layer in layers:
+        seg, duck = render_layer(layer["kind"], meta, int(layer["seed"]))
+        seg = seg.fade_in(6).fade_out(10)
+        parts.append((seg, duck))
+    return parts
+
+
+def generate_loop(style: str, bpm: int, output_path: str, seed: int, bars: int = None, layers=None):
     """Бесшовный луп того же бита (тот же seed): только секция main, целое число тактов,
-    без intro/break и без fade in/out.
+    без intro/break и без fade in/out. layers=[{"kind","seed"}] — дорожки поверх лупа.
 
     Возвращает (output_path, bars). Длина ровно bars * 240 / bpm секунд (с точностью до сэмпла).
     """
@@ -925,9 +946,10 @@ def generate_loop(style: str, bpm: int, output_path: str, seed: int, bars: int =
     kicks = kicks + [t - loop_ms for t in kicks if t > loop_ms - 400]
 
     total_ms = int(math.ceil(loop_ms)) + 20
+    layer_parts = _loop_layer_parts(layers, style, bpm, seed, bars, plan, bar_ms_f, step_ms, loop_ms)
     track = combine(
         style,
-        [(drums, False), (bass, True), (extra, False), (ambient, False)],
+        [(drums, False), (bass, True), (extra, False), (ambient, False)] + layer_parts,
         kicks, total_ms, fade=False, normalize=False,
     )
     # Без fade in/out. Сначала точная длина, нормализация, затем стык.
@@ -944,7 +966,7 @@ generate_loop.last_ambient = None
 
 
 def generate_loop_repeats(style: str, bpm: int, output_path: str, seed: int,
-                         repeats: int, bars: int = None):
+                         repeats: int, bars: int = None, layers=None):
     """Бесшовный луп, повторённый N раз. Возвращает (path, bars, repeats)."""
     preferred = int(bars) if bars else None
     bars, choices = loop_repeat_choices(bpm, preferred)
@@ -954,7 +976,7 @@ def generate_loop_repeats(style: str, bpm: int, output_path: str, seed: int,
     import tempfile as _tmp
     with _tmp.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         unit_path = os.path.join(tmp, "unit.wav")
-        generate_loop(style, bpm, unit_path, seed, bars)
+        generate_loop(style, bpm, unit_path, seed, bars, layers=layers)
         unit = AudioSegment.from_wav(unit_path)
     out = repeat_loop(unit, n)
     out.export(output_path, format="wav").close()

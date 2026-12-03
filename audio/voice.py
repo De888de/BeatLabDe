@@ -191,7 +191,7 @@ def render_backing(recipe: dict, total_ms: float) -> AudioSegment:
         n = max(1, int(math.ceil(total_ms * SAMPLE_RATE / 1000.0 / unit - 1e-12)))
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = os.path.join(tmp, "unit.wav")
-            generate_loop(recipe["style"], bpm, path, int(recipe["seed"]), bars)
+            generate_loop(recipe["style"], bpm, path, int(recipe["seed"]), bars, layers=recipe.get("layers") or None)
             unit_seg = AudioSegment.from_wav(path)
         out = repeat_loop(unit_seg, n, fade_out_ms=0)
         if abs(len(out) - total_ms) <= 1:

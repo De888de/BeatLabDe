@@ -15,3 +15,10 @@ PASS_DURATION_DAYS = 30
 VALID_STYLES = ["techno", "hip-hop", "house"]
 BPM_MIN = 60
 BPM_MAX = 200
+
+# Обложка для кнопки «📤 Отправить» (миниатюра аудио). Можно заменить в .env: COVER_PATH=путь/к/картинке.jpg
+# Относительный путь считается от папки проекта. При отправке картинка уменьшается до ≤320 px и <200 КБ.
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+_cover = os.getenv("COVER_PATH", "assets/cover.jpg")
+COVER_PATH = _cover if os.path.isabs(_cover) else os.path.join(_BASE_DIR, _cover)
+BOT_URL = os.getenv("BOT_URL", "https://t.me/BeatLabDe_bot")

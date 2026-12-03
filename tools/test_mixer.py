@@ -28,6 +28,7 @@ from audio.voice import (  # noqa: E402
     VoiceError, duck_envelope, load_voice, mix_voice, plan_total_ms, plan_total_sec, process_voice,
     source_length_ms,
 )
+from audio.share import SHARE_CAPTION, clean_title, cover_thumbnail, export_share_mp3, share_caption  # noqa: E402
 from audio.voice_fx import (  # noqa: E402
     FX_CODES, VOICE_FX, apply_voice_effect, voice_title,
 )
@@ -321,8 +322,19 @@ class FakeMessage:
         self.log.append(("answer", text, reply_markup))
 
     async def answer_audio(self, audio=None, title=None, duration=None, performer=None,
-                           caption=None, parse_mode=None, reply_markup=None):
-        self.log.append(("audio", dict(title=title, duration=duration, performer=performer, caption=caption), reply_markup))
+                           caption=None, parse_mode=None, reply_markup=None, thumbnail=None):
+        import shutil as _sh
+        copy = thumb_copy = None
+        if thumbnail is not None and getattr(thumbnail, "path", None):
+            thumb_copy = tempfile.mktemp(suffix=".jpg")
+            _sh.copy(thumbnail.path, thumb_copy)
+        if getattr(audio, "path", None) and os.path.isfile(audio.path):  # файл живёт только на время отправки
+            ext = os.path.splitext(getattr(audio, "filename", None) or audio.path)[1] or ".ogg"
+            copy = tempfile.mktemp(suffix=ext)
+            _sh.copy(audio.path, copy)
+        self.log.append(("audio", dict(title=title, duration=duration, performer=performer, caption=caption,
+                                       parse_mode=parse_mode, thumbnail=thumb_copy, file=copy,
+                                       filename=getattr(audio, "filename", None)), reply_markup))
 
 
 class FakeCallback:
@@ -640,8 +652,8 @@ def test_voice_audio(tmp):
                     best, best_d = freq, d
     check(abs(f_key - best) < 8,
           f"autotune snaps 270 Hz to beat key ({sname})", f"{f_key:.1f} Hz (expect {best:.1f})")
-    check("Автотюн (аля Шер)" in VOICE_FX["a"]["button"] and VOICE_FX["d"]["button"] == "😈 Тёмный властелин",
-          "picker labels: Автотюн (аля Шер) and Тёмный властелин")
+    check(VOICE_FX["a"]["button"] == "🎤 Автотюн" and VOICE_FX["d"]["button"] == "😈 Тёмный властелин",
+          "picker labels: 🎤 Автотюн and 😈 Тёмный властелин")
 
 
 async def test_handlers(tmp):
@@ -1258,7 +1270,8 @@ async def test_loop_handlers(tmp):
         loop_datas = all_callback_data(audio[0][2])
         check(f"mx_v_{row['id']}" in loop_datas,
               "loop result 🎤 Голос points at the loop, not the 8 s beat")
-        check(f"mx_lay_{beat_id}" in loop_datas, "loop result 🎚 Пульт still opens the beat desk")
+        check(f"mx_lay_{row['id']}" in loop_datas and f"mx_lay_{beat_id}" not in loop_datas,
+              "loop result 🎚 Пульт opens the loop's own desk (not the beat desk)")
         check((await db.check_daily_limit(U))[1] == rem_before and await db.mixer_access(U) == access_before,
               "loop stays free: daily limit and mixer trial untouched")
         # повтор той же склейки не дублирует запись
@@ -1286,8 +1299,6 @@ async def test_loop_handlers(tmp):
         check(cb.message.log[-1][0] == "audio" and os.path.exists(loop_row["file_path"])
               and " × 3" in cb.message.log[-1][1]["caption"],
               "loop ×N regenerated from recipe after missing file")
-        opened = all_callback_data(cb.message.log[-1][2]) if len(cb.message.log[-1]) > 2 else all_callback_data(cb.message.log[-1][1].get("reply_markup") if isinstance(cb.message.log[-1][1], dict) else None)
-        # mixer_open for a loop answers with audio then may also send a menu; collect all markups
         all_open = []
         for ev in cb.message.log:
             if ev[0] == "audio":
@@ -1305,6 +1316,407 @@ async def test_loop_handlers(tmp):
 
 
 
+async def test_loop_voice_flow(tmp):
+    """Сквозной сценарий через обработчики: луп ×4 8-секундного бита + голос 3 с по всем путям UI."""
+    print("\n== Луп ×4 + голос: все пути UI, длина результата ==")
+    import time
+    from handlers import mixer as mx
+
+    cwd = os.getcwd()
+    work = os.path.join(tmp, "work_loopvoice")
+    os.makedirs(work)
+    os.chdir(work)
+    try:
+        db.DB_PATH = os.path.join(work, "lv.db")
+        await db.init_db()
+        U = 7001
+        db.ADMIN_IDS.add(U)  # без Pass/лимитов: проверяем длину, а не пэйволл
+        os.makedirs("tracks", exist_ok=True)
+        style, bpm, seed = "house", 200, 4242
+        wav = os.path.join(work, "t.wav")
+        generate_beat(style, bpm, wav, 8, seed)
+        wav_to_ogg(wav, "tracks/lv_beat.ogg", "Тихая ночь", seed=seed)
+        beat_id = await db.save_track(U, style, bpm, "tracks/lv_beat.ogg", title="Тихая ночь",
+                                      seed=seed, duration=8, kind="beat")
+        voice_ogg = os.path.join(work, "in_voice.ogg")
+        synth_voice(3.0).export(voice_ogg, format="ogg", codec="libopus")
+        voice_item = SimpleNamespace(file_size=30000, duration=3, mime_type="audio/ogg", file_name=None)
+
+        # 1) луп ×4 через обработчик, как в чате
+        cb = await run(mx.loop_entry, f"loop_{style}_{bpm}_8_{seed}_4", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        loop_msg_markup = audio[0][2]
+        bars, _ = loop_repeat_choices(bpm)
+        loop_frames = loop_length_samples(bpm, bars) * 4
+        loop_ms = loop_frames * 1000.0 / SAMPLE_RATE
+        loop_row = await db.find_loop_track(U, seed, 4)
+        check(loop_row and loop_row["meta"].get("repeats") == 4 and loop_row["meta"].get("bars") == bars
+              and loop_row["seed"] == seed and loop_row["kind"] == "loop",
+              "loop ×4 row has seed, bars and repeats in DB", str(loop_row and loop_row["meta"]))
+        check(abs(loop_ms / 1000 - 38.4) < 0.01 and loop_ms > 8000 * 4,
+              "loop ×4 is much longer than the 8 s beat", f"{loop_ms / 1000:.2f} s")
+        loop_id = loop_row["id"]
+        base = mx.voice_base(loop_row)
+        check(base["kind"] == "loop" and base["repeats"] == 4 and base["bars"] == bars,
+              "voice_base keeps loop recipe (kind, bars, repeats)", str(base))
+
+        async def record_and_mix(start_data, code, label, expect_ms, keep_session=False):
+            """mx_v_* → запись голоса → mx_ef_<эффект> → длина сохранённого результата."""
+            cb = await run(mx.mixer_voice_start, start_data, U, audio_message=True)
+            check(U in mx.VOICE_PENDING, f"{label}: voice prompt shown", str(cb.alerts))
+            target = mx.VOICE_PENDING[U][0]
+            m = FakeVoiceMessage(U, voice_ogg, voice=voice_item)
+            await mx.mixer_voice_receive(m)
+            check(mx.VOICE_SESSION.get(U, {}).get("track_id") == target,
+                  f"{label}: session keeps the same track id", f"{target}")
+            before = await db.count_tracks(U)
+            cb = await run(mx.mixer_voice_effect, f"mx_ef_{code}", U, audio_message=True)
+            audio = [e for e in cb.message.log if e[0] == "audio"]
+            row = (await db.list_tracks(U, 1, 0))[0]
+            ok = len(audio) == 1 and row["kind"] == "voice" and await db.count_tracks(U) == before + 1
+            seg = AudioSegment.from_file(row["file_path"]) if ok else None
+            got = len(seg) if seg else -1
+            check(ok and abs(got - expect_ms) <= 60,
+                  f"{label}: output length == saved loop ({expect_ms / 1000:.2f} s)",
+                  f"got {got} ms, parent {row.get('parent_id')}, msg={cb.message.log[-1][1] if not audio else ''}")
+            if ok:
+                check(row["parent_id"] == target and abs((audio[0][1]["duration"] or 0) - round(expect_ms / 1000)) <= 1,
+                      f"{label}: parent is the loop, telegram duration ≈ loop")
+            return row
+
+        # 2) кнопка «🎤 Голос» под сообщением лупа
+        voice_btn = [d for d in all_callback_data(loop_msg_markup) if d.startswith("mx_v_")]
+        check(voice_btn == [f"mx_v_{loop_id}"], "loop message 🎤 Голос targets the loop id", str(voice_btn))
+        for code in FX_CODES:
+            await record_and_mix(voice_btn[0], code, f"loop msg Голос, effect {code}", loop_ms)
+
+        # 3) «🎚 Пульт» под сообщением лупа → пульт лупа → «🎤 Голос»
+        pult = [d for d in all_callback_data(loop_msg_markup) if d.startswith("mx_lay_") or d == "mx_l_0"]
+        check(pult == [f"mx_lay_{loop_id}"], "loop message 🎚 Пульт targets the loop id", str(pult))
+        cb = await run(mx.mixer_pick_layer, pult[0], U, audio_message=True)
+        desk = all_callback_data(cb.message.log[-1][2])
+        check(f"mx_v_{loop_id}" in desk and f"mx_v_{beat_id}" not in desk,
+              "loop desk offers 🎤 Голос on the loop (not on the 8 s beat)", str(desk))
+        check({f"mx_y_{loop_id}_{k}" for k in LAYER_KINDS} <= set(desk) and not any(f"_{beat_id}_" in d for d in desk),
+              "loop desk layer buttons target the loop (not the beat)", str(desk))
+        check(all(len(d.encode()) <= 64 for d in desk), "loop desk callback_data <= 64 bytes")
+        await record_and_mix(f"mx_v_{loop_id}", "n", "loop Пульт → Голос", loop_ms)
+        # пульт самого бита — голос и дорожки там на бит (8 с), это осознанно
+        cb = await run(mx.mixer_pick_layer, f"mx_lay_{beat_id}", U, audio_message=True)
+        beat_desk = all_callback_data(cb.message.log[-1][2])
+        check(f"mx_v_{beat_id}" in beat_desk, "beat desk 🎤 Голос targets the beat")
+
+        # 4) из истории: список → открыть луп → «🎤 Голос»
+        hist, page = [], 0
+        while f"mx_o_{loop_id}" not in hist and page < 10:
+            cb = await run(mx.mixer_list, f"mx_l_{page}", U)
+            hist = all_callback_data(cb.message.log[-1][2])
+            page += 1
+        check(f"mx_o_{loop_id}" in hist, "history lists the loop", f"pages checked {page}")
+        cb = await run(mx.mixer_open, f"mx_o_{loop_id}", U)
+        opened = [d for e in cb.message.log if e[0] in ("audio", "answer", "edit") and e[-1] is not None
+                  for d in all_callback_data(e[-1])]
+        check(f"mx_v_{loop_id}" in opened, "history: opened loop has 🎤 Голос on the loop", str(opened))
+        await record_and_mix(f"mx_v_{loop_id}", "r", "history loop → Голос", loop_ms)
+
+        # 5) «🔄 Другой эффект» после голоса: длина прежняя, голос не записывается заново
+        cb = await run(mx.mixer_voice_reeffect, "mx_ee", U, audio_message=True)
+        check("mx_ef_a" in all_callback_data(cb.message.log[-1][2]), "re-effect picker lists Автотюн")
+        for code in ("a", "b", "d"):
+            cb = await run(mx.mixer_voice_effect, f"mx_ef_{code}", U, audio_message=True)
+            row = (await db.list_tracks(U, 1, 0))[0]
+            got = len(AudioSegment.from_file(row["file_path"]))
+            check(row["kind"] == "voice" and row["parent_id"] == loop_id and abs(got - loop_ms) <= 60,
+                  f"re-effect {code} keeps the loop length", f"{got} ms vs {loop_ms:.0f}")
+
+        # 6) голос под обычным битом по-прежнему даёт длину бита
+        row = await record_and_mix(f"mx_v_{beat_id}", "n", "beat Голос", 8000)
+
+        # 7) тот же луп, повторно открытый из истории после удаления файла
+        os.remove(loop_row["file_path"])
+        cb = await run(mx.mixer_open, f"mx_o_{loop_id}", U)
+        check(os.path.exists(loop_row["file_path"]), "loop regenerated from recipe for voice flow")
+        await record_and_mix(f"mx_v_{loop_id}", "a", "regenerated loop → Голос (autotune)", loop_ms)
+    finally:
+        db.ADMIN_IDS.discard(7001)
+        os.chdir(cwd)
+
+
+async def test_loop_layers_flow(tmp):
+    """Луп ×4 → дорожка Бас → дорожка Перкуссия → голос (все эффекты, в т.ч. автотюн): длина всегда как у лупа."""
+    print("\n== Луп ×4 → слои → голос: длина = луп на каждом шаге ==")
+    from handlers import mixer as mx
+
+    cwd = os.getcwd()
+    work = os.path.join(tmp, "work_looplayers")
+    os.makedirs(work)
+    os.chdir(work)
+    try:
+        db.DB_PATH = os.path.join(work, "ll.db")
+        await db.init_db()
+        U = 7101
+        db.ADMIN_IDS.add(U)
+        os.makedirs("tracks", exist_ok=True)
+        style, bpm, seed = "house", 200, 4242
+        wav = os.path.join(work, "t.wav")
+        generate_beat(style, bpm, wav, 8, seed)
+        wav_to_ogg(wav, "tracks/ll_beat.ogg", "Тихая ночь", seed=seed)
+        beat_id = await db.save_track(U, style, bpm, "tracks/ll_beat.ogg", title="Тихая ночь",
+                                      seed=seed, duration=8, kind="beat")
+        voice_ogg = os.path.join(work, "in_voice.ogg")
+        synth_voice(3.0).export(voice_ogg, format="ogg", codec="libopus")
+        voice_item = SimpleNamespace(file_size=30000, duration=3, mime_type="audio/ogg", file_name=None)
+
+        cb = await run(mx.loop_entry, f"loop_{style}_{bpm}_8_{seed}_4", U, audio_message=True)
+        loop_row = await db.find_loop_track(U, seed, 4)
+        bars, _ = loop_repeat_choices(bpm)
+        loop_ms = loop_length_samples(bpm, bars) * 4 * 1000.0 / SAMPLE_RATE
+        loop_id = loop_row["id"]
+
+        async def ogg_len(row):
+            return len(AudioSegment.from_file(row["file_path"]))
+
+        async def newest():
+            return (await db.list_tracks(U, 1, 0))[0]
+
+        # шаг 1: Пульт лупа → Бас
+        cb = await run(mx.mixer_pick_layer, f"mx_lay_{loop_id}", U, audio_message=True)
+        check(f"mx_y_{loop_id}_bass" in all_callback_data(cb.message.log[-1][2]), "loop desk offers layers on the loop")
+        cb = await run(mx.mixer_run_layer, f"mx_y_{loop_id}_bass", U, audio_message=True)
+        audio = [e for e in cb.message.log if e[0] == "audio"]
+        l1 = await newest()
+        check(len(audio) == 1 and l1["kind"] == "layer" and l1["meta"]["base"].get("kind") == "loop"
+              and l1["meta"]["base"].get("repeats") == 4 and l1["parent_id"] == loop_id,
+              "layer on loop stores loop recipe (kind=loop, repeats=4)", str(l1["meta"]["base"]))
+        got = await ogg_len(l1)
+        check(abs(got - loop_ms) <= 60, "loop + Бас keeps full loop ×4 length", f"{got} vs {loop_ms:.0f} ms")
+        check(abs((audio[0][1]["duration"] or 0) - round(loop_ms / 1000)) <= 1, "telegram duration of layered loop ≈ loop")
+        menu1 = all_callback_data(audio[0][2])
+        check(f"mx_lay_{l1['id']}" in menu1 and menu1.count(f"mx_lay_{l1['id']}") == 2,
+              "layered loop: ➕ Ещё дорожка and 🎚 Пульт both open the loop desk", str(menu1))
+
+        # шаг 2: ещё дорожка на результате (цепочка) → Перкуссия
+        cb = await run(mx.mixer_pick_layer, f"mx_lay_{l1['id']}", U, audio_message=True)
+        desk = all_callback_data(cb.message.log[-1][2])
+        check({f"mx_y_{l1['id']}_{k}" for k in LAYER_KINDS} <= set(desk) and f"mx_v_{l1['id']}" in desk,
+              "chained loop desk offers layers + voice on the layered loop")
+        cb = await run(mx.mixer_run_layer, f"mx_y_{l1['id']}_perc", U, audio_message=True)
+        l2 = await newest()
+        got = await ogg_len(l2)
+        check(l2["kind"] == "layer" and [x["kind"] for x in l2["meta"]["layers"]] == ["bass", "perc"]
+              and abs(got - loop_ms) <= 60,
+              "loop + Бас + Перкуссия keeps full loop ×4 length", f"{got} vs {loop_ms:.0f} ms")
+        check(l2["title"].endswith("+ Бас + Перкуссия") and "Loop ×4" in l2["title"], "chain title accumulates layers", l2["title"])
+
+        # слои реально слышны: отличается от чистого лупа
+        a = AudioSegment.from_file(loop_row["file_path"]) if os.path.exists(loop_row["file_path"]) else None
+        if a is not None:
+            b = AudioSegment.from_file(l2["file_path"])
+            check(residual(b[:20000], a[:20000]) > 0.05, "layers audibly change the loop")
+
+        # из истории после потери файла — пересборка с теми же слоями и длиной
+        os.remove(l2["file_path"])
+        cb = await run(mx.mixer_open, f"mx_o_{l2['id']}", U)
+        check(os.path.exists(l2["file_path"]) and abs(await ogg_len(l2) - loop_ms) <= 60,
+              "layered loop regenerated from recipe keeps loop length")
+
+        # шаг 3: голос на цепочке — каждый эффект, включая автотюн
+        for code in FX_CODES:
+            cb = await run(mx.mixer_voice_start, f"mx_v_{l2['id']}", U, audio_message=True)
+            m = FakeVoiceMessage(U, voice_ogg, voice=voice_item)
+            await mx.mixer_voice_receive(m)
+            cb = await run(mx.mixer_voice_effect, f"mx_ef_{code}", U, audio_message=True)
+            v = await newest()
+            got = await ogg_len(v)
+            check(v["kind"] == "voice" and v["parent_id"] == l2["id"] and abs(got - loop_ms) <= 60,
+                  f"loop + Бас + Перк + Голос (effect {code}) keeps loop length", f"{got} vs {loop_ms:.0f} ms")
+        # «Другой эффект» на том же голосе
+        cb = await run(mx.mixer_voice_effect, "mx_ef_a", U, audio_message=True)
+        v = await newest()
+        check(abs(await ogg_len(v) - loop_ms) <= 60, "re-effect autotune on layered loop keeps loop length")
+
+        # Пульт под результатом голоса недоступен для слоёв; голос на слое одного бита не затронут
+        cb = await run(mx.mixer_run_layer, f"mx_y_{beat_id}_pad", U, audio_message=True)
+        lb = await newest()
+        check(lb["kind"] == "layer" and abs(await ogg_len(lb) - 8000) <= 60, "layer on a plain beat stays 8 s")
+    finally:
+        db.ADMIN_IDS.discard(7101)
+        os.chdir(cwd)
+
+
+def test_loop_layers_audio(tmp):
+    print("\n== Луп + дорожки: точная длина и стыки ==")
+    bars = loop_bars_for_bpm(124)
+    n_samples = loop_length_samples(124, bars)
+    layers = [new_layer("bass"), new_layer("perc"), new_layer("pad")]
+    out = os.path.join(tmp, "loop_layers.wav")
+    generate_loop_repeats("house", 124, out, seed=4242, repeats=3, bars=bars, layers=layers)
+    seg = AudioSegment.from_wav(out)
+    check(abs(int(seg.frame_count()) - n_samples * 3) <= 1 and 0.3 < seg.max / seg.max_possible_amplitude < 1.0,
+          "layered loop ×3 exact sample length", f"{int(seg.frame_count())}/{n_samples * 3}")
+    x = np.array(seg.get_array_of_samples(), dtype=np.float64)
+    jumps = [abs(x[i * n_samples] - x[i * n_samples - 1]) for i in (1, 2)]
+    check(max(jumps) < 3000, "layered loop seams have no click", f"jumps {jumps}")
+    again = os.path.join(tmp, "loop_layers2.wav")
+    generate_loop_repeats("house", 124, again, seed=4242, repeats=3, bars=bars, layers=layers)
+    check(corr(AudioSegment.from_wav(again), seg) > 0.9999, "layered loop is reproducible from recipe")
+    plain = os.path.join(tmp, "loop_plain.wav")
+    generate_loop_repeats("house", 124, plain, seed=4242, repeats=3, bars=bars)
+    check(residual(seg, AudioSegment.from_wav(plain)) > 0.05, "layers differ from the plain loop")
+    rec = os.path.join(tmp, "loop_layers_recipe.wav")
+    base = {"kind": "loop", "style": "house", "bpm": 124, "seed": 4242, "duration": 46, "bars": bars, "repeats": 3}
+    add_layers(base, layers, rec)
+    check(abs(int(AudioSegment.from_wav(rec).frame_count()) - n_samples * 3) <= 1
+          and corr(AudioSegment.from_wav(rec), seg) > 0.9999,
+          "add_layers(loop base) matches generate_loop_repeats(layers)")
+
+
+async def test_share(tmp):
+    print("\n== 📤 Отправить: чистое имя, обложка, подпись ==")
+    import subprocess
+    from handlers import mixer as mx
+    import config
+
+    cases = {
+        "Ритм неоновых волн": "Ритм неоновых волн",
+        "Ритм неоновых волн (Loop ×4)": "Ритм неоновых волн",
+        "Ритм неоновых волн (Loop ×3) + Бас + Перкуссия": "Ритм неоновых волн",
+        "Тихая ночь + Пэд": "Тихая ночь",
+        "Тихая ночь + Голос (Автотюн)": "Тихая ночь",
+        "Тихая ночь + Голос (Тёмный властелин)": "Тихая ночь",
+        "Тихая ночь (Loop ×5) + Бас + Голос (Робот)": "Тихая ночь",
+        "Тихая ночь × Дождь у моря": "Тихая ночь",
+    }
+    bad = {k: clean_title(k) for k, v in cases.items() if clean_title(k) != v}
+    check(not bad, "clean_title strips (Loop ×N), + слои, + Голос (эффект), микс A × B", str(bad))
+
+    thumb = cover_thumbnail(config.COVER_PATH)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height", "-of", "csv=p=0", thumb], capture_output=True, text=True).stdout.strip()
+    w, h = (int(v) for v in probe.split(","))
+    check(thumb and max(w, h) <= 320 and os.path.getsize(thumb) < 200 * 1024,
+          "cover thumbnail ≤320 px JPEG <200 KB", f"{w}x{h} {os.path.getsize(thumb)} B")
+    big = os.path.join(tmp, "big_cover.jpg")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", config.COVER_PATH, "-vf", "scale=1600:1600", big], check=True)
+    t2 = cover_thumbnail(big)
+    probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream=width,height", "-of", "csv=p=0", t2], capture_output=True, text=True).stdout.strip()
+    w, h = (int(v) for v in probe.split(","))
+    check(max(w, h) <= 320 and os.path.getsize(t2) < 200 * 1024, "large cover is shrunk at runtime", f"{w}x{h}")
+    check(cover_thumbnail(os.path.join(tmp, "missing.jpg")) is None, "missing cover → no thumbnail, no crash")
+
+    cap = share_caption("Тихая ночь (Loop ×4) + Бас")
+    check(cap.startswith("🎵 <b>Тихая ночь</b>") and "@BeatLabDe_bot" in cap and "Лаборатория Δ Delta Lab" in cap and SHARE_CAPTION in cap,
+          "share_caption starts with 🎵 clean name", cap)
+    wav = os.path.join(tmp, "share_src.wav")
+    generate_beat("house", 124, wav, 8, 7)
+    mp3 = os.path.join(tmp, "share_out.mp3")
+    export_share_mp3(wav, mp3, "Стекло тени", config.COVER_PATH)
+    tags = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title,artist",
+                           "-of", "default=nw=1", mp3], capture_output=True, text=True).stdout
+    pic = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                          "-show_entries", "stream=codec_type:stream_disposition=attached_pic",
+                          "-of", "default=nw=1", mp3], capture_output=True, text=True).stdout
+    check("title=Стекло тени" in tags and "Delta Lab" in tags and "attached_pic=1" in pic,
+          "export_share_mp3 writes ID3 title/artist and APIC cover", (tags + pic).strip())
+    os.remove(mp3)  # файл уже закрыт (Windows)
+    check(not os.path.exists(mp3), "export_share_mp3 leaves the file closed (can be deleted)")
+
+    cwd = os.getcwd()
+    work = os.path.join(tmp, "work_share")
+    os.makedirs(work)
+    os.chdir(work)
+    try:
+        db.DB_PATH = os.path.join(work, "sh.db")
+        await db.init_db()
+        U, OTHER = 7201, 7202
+        await db.get_or_create_user(U)
+        os.makedirs("tracks", exist_ok=True)
+        wav = os.path.join(work, "t.wav")
+
+        async def mk(kind, title, seed, **kw):
+            path = f"tracks/{kind}_{seed}.ogg"
+            generate_beat("house", 124, wav, 8, seed)
+            wav_to_ogg(wav, path, title, seed=seed)
+            return await db.save_track(U, "house", 124, path, title=title, seed=seed, duration=8, kind=kind, **kw)
+
+        ids = {
+            "beat": await mk("beat", "Тихая ночь", 1),
+            "loop": await mk("loop", "Тихая ночь (Loop ×4)", 2, meta={"bars": 8, "repeats": 4}),
+            "layer": await mk("layer", "Тихая ночь (Loop ×4) + Бас", 3,
+                              meta={"base": {"kind": "loop", "style": "house", "bpm": 124, "seed": 3, "duration": 8,
+                                             "bars": 8, "repeats": 2, "title": "Тихая ночь (Loop ×4)"},
+                                    "layers": [new_layer("bass")]}),
+            "mix": await mk("mix", "Тихая ночь × Дождь", 4,
+                            meta={"a": {"style": "house", "bpm": 124, "duration": 8, "seed": 4},
+                                  "b": {"style": "techno", "bpm": 128, "duration": 8, "seed": 5}, "mode": "d"}),
+            "voice": await mk("voice", "Тихая ночь + Голос (Автотюн)", 6),
+        }
+        other = await db.save_track(OTHER, "house", 124, "x.ogg", title="Чужой", seed=9, duration=8)
+
+        used_before = (await db.check_daily_limit(U))[1], await db.mixer_access(U)
+        for kind, tid in ids.items():
+            cb = await run(mx.mixer_share, f"mx_s_{tid}", U, audio_message=True)
+            audio = [e for e in cb.message.log if e[0] == "audio"]
+            ok = len(audio) == 1
+            info = audio[0][1] if ok else {}
+            markup = audio[0][2] if ok else None
+            datas = [d for d in (all_callback_data(markup) if markup else []) if d]
+            urls = [b.url for row in markup.inline_keyboard for b in row] if markup else []
+            cap = info.get("caption") or ""
+            check(ok and info["title"] == "Тихая ночь" and info["performer"] == "Лаборатория Δ Delta Lab",
+                  f"share {kind}: clean title + Delta Lab performer", str(info.get("title")))
+            check(ok and cap.startswith("🎵 <b>Тихая ночь</b>") and "@BeatLabDe_bot" in cap and "Лаборатория Δ Delta Lab" in cap
+                  and SHARE_CAPTION in cap and info.get("parse_mode") == "HTML",
+                  f"share {kind}: caption starts with 🎵 name, then authorship and invite", cap)
+            check(ok and (info.get("filename") or "").endswith("Тихая ночь.mp3")
+                  and (info.get("file") or "").endswith(".mp3"),
+                  f"share {kind}: sent as '<poetic name>.mp3'", f"{info.get('filename')} {info.get('file')}")
+            check(ok and info["thumbnail"] and os.path.getsize(info["thumbnail"]) < 200 * 1024,
+                  f"share {kind}: cover thumbnail attached")
+            check(ok and not datas and any("BeatLabDe_bot" in (u or "") for u in urls),
+                  f"share {kind}: URL button to the bot, no mixer buttons", f"{urls} {datas}")
+            if ok and info["file"]:
+                tags = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                       "format_tags=title,artist", "-of", "default=nw=1", info["file"]],
+                                      capture_output=True, text=True).stdout
+                check("title=Тихая ночь" in tags and "Delta Lab" in tags,
+                      f"share {kind}: ID3 title and artist tags", tags.strip().replace("\n", " | "))
+                pic = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                                      "-show_entries", "stream=codec_type,codec_name:stream_disposition=attached_pic",
+                                      "-of", "default=nw=1", info["file"]],
+                                     capture_output=True, text=True).stdout
+                check("codec_type=video" in pic and "attached_pic=1" in pic,
+                      f"share {kind}: MP3 has embedded APIC cover", pic.strip().replace("\n", " | "))
+        check((await db.check_daily_limit(U))[1] == used_before[0] and await db.mixer_access(U) == used_before[1],
+              "share is free: no daily limit, no trial spent")
+        # чужой трек
+        cb = await run(mx.mixer_share, f"mx_s_{other}", U, audio_message=True)
+        check(cb.alerts and not [e for e in cb.message.log if e[0] == "audio"], "share of someone else's track denied")
+        # файл удалён и пересобрать нельзя (голос)
+        os.remove((await db.get_track(ids["voice"], U))["file_path"])
+        cb = await run(mx.mixer_share, f"mx_s_{ids['voice']}", U, audio_message=True)
+        check("Отправить нечего" in cb.message.log[-1][1], "share of an unrecoverable voice track warns")
+        # файл бита удалён, пересборка по seed
+        os.remove((await db.get_track(ids["beat"], U))["file_path"])
+        cb = await run(mx.mixer_share, f"mx_s_{ids['beat']}", U, audio_message=True)
+        check([e for e in cb.message.log if e[0] == "audio"], "share rebuilds a deleted beat from its recipe")
+
+        # кнопка есть на каждом результате
+        seed_menu = mx.result_menu("house", 124, 8, 1, track_id=ids["beat"])
+        loop_menu = mx.result_menu("house", 124, 8, 2, track_id=ids["beat"], voice_id=ids["loop"])
+        check(f"mx_s_{ids['beat']}" in all_callback_data(seed_menu), "beat result has 📤 Отправить")
+        check(f"mx_s_{ids['loop']}" in all_callback_data(loop_menu), "loop result 📤 Отправить targets the loop")
+        for name, m in (("layer/mix", mx.result_menu_for(ids["layer"], True)),
+                        ("voice", mx.result_menu_for(ids["voice"], False, re_effect=True)),
+                        ("history", mx.track_menu(await db.get_track(ids["mix"], U)))):
+            tid = {"layer/mix": ids["layer"], "voice": ids["voice"], "history": ids["mix"]}[name]
+            d = all_callback_data(m)
+            check(f"mx_s_{tid}" in d and all(len(x.encode()) <= 64 for x in d), f"{name} menu has 📤 Отправить, callback ≤ 64 bytes")
+    finally:
+        os.chdir(cwd)
+
+
 def main():
     global failed
     with tempfile.TemporaryDirectory() as tmp:
@@ -1316,6 +1728,10 @@ def main():
         asyncio.run(test_handlers(tmp))
         test_loop_repeats_audio(tmp)
         asyncio.run(test_loop_handlers(tmp))
+        asyncio.run(test_loop_voice_flow(tmp))
+        test_loop_layers_audio(tmp)
+        asyncio.run(test_loop_layers_flow(tmp))
+        asyncio.run(test_share(tmp))
         test_voice_audio(tmp)
         asyncio.run(test_voice_handlers(tmp))
     clipped = [p for p in _pre_peaks if p >= 32767]

@@ -19,8 +19,9 @@ from aiogram.types import (
     CallbackQuery, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup, Message,
 )
 
-from audio.convert import ARTIST, wav_to_ogg
+from audio.convert import ARTIST, SITE_URL, wav_to_ogg
 from audio.layers import LAYER_BUTTONS, LAYER_KINDS, LAYER_NAMES
+from audio.share import clean_title, cover_thumbnail, export_share_mp3, share_caption
 from audio.mixer import (
     MIX_MODES, add_layers, layer_title, mix_beats, mix_title, new_layer, render_recipe,
 )
@@ -29,7 +30,7 @@ from audio.synth import (
     loop_repeat_choices, loop_unit_seconds,
 )
 from audio.titles import generate_title, sanitize_filename
-from config import BPM_MAX, BPM_MIN, VALID_STYLES
+from config import BOT_URL, BPM_MAX, BPM_MIN, COVER_PATH, VALID_STYLES
 from audio.voice import MAX_VOICE_SEC, VoiceError, load_voice, mix_voice, validate_voice
 from audio.voice_fx import FX_CODES, VOICE_FX, voice_title
 from db import (
@@ -94,9 +95,31 @@ def can_mix(t: dict) -> bool:
 def can_layer(t: dict) -> bool:
     if t["kind"] == "beat":
         return t.get("seed") is not None and bool(t.get("duration"))
+    if t["kind"] == "loop":
+        return t.get("seed") is not None
     if t["kind"] == "layer":
         return bool(t["meta"].get("base")) and bool(t["meta"].get("layers"))
     return False
+
+
+def is_loop_based(t: dict) -> bool:
+    """Луп ×N или цепочка дорожек поверх лупа: длина всегда N кругов лупа."""
+    if t["kind"] == "loop":
+        return True
+    return t["kind"] == "layer" and (t["meta"].get("base") or {}).get("kind") == "loop"
+
+
+def loop_recipe(t: dict) -> dict:
+    """Рецепт основы-лупа {kind=loop, style, bpm, seed, bars, repeats, duration, title} для лупа и слоёв на нём."""
+    if t["kind"] == "layer":
+        return dict(t["meta"]["base"])
+    meta = t.get("meta") or {}
+    return {
+        "kind": "loop", "style": t["style"], "bpm": t["bpm"], "seed": t["seed"],
+        "duration": t["duration"], "title": t["title"],
+        "bars": meta.get("bars") or loop_bars_for_bpm(int(t["bpm"])),
+        "repeats": int(meta.get("repeats") or 1),
+    }
 
 
 def can_voice(t: dict) -> bool:
@@ -117,7 +140,7 @@ def voice_base(t: dict) -> dict:
         base = dict(t["meta"]["base"])
         base["layers"] = list(t["meta"]["layers"])
         base["style"], base["bpm"] = t["style"], t["bpm"]
-        base["kind"] = "layer"
+        base["kind"] = "loop" if base.get("kind") == "loop" else "layer"
         return base
     if kind == "loop":
         meta = t.get("meta") or {}
@@ -153,6 +176,11 @@ def can_regenerate(t: dict) -> bool:
     return False
 
 
+def share_row(track_id: int):
+    """Кнопка «📤 Отправить» (бесплатно): чистое имя + обложка, без кнопок пульта."""
+    return [InlineKeyboardButton(text="📤 Отправить", callback_data=f"mx_s_{track_id}")]
+
+
 def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = None, voice_id: int = None):
     """Клавиатура под только что созданным битом. «Пульт» открывает дорожки этого бита.
 
@@ -167,9 +195,14 @@ def result_menu(style: str, bpm: int, duration: int, seed: int, track_id: int = 
     ]
     vid = voice_id or track_id
     if vid:
-        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{vid}")])
-    if track_id:
-        pult = f"mx_lay_{track_id}"
+        rows.append([
+            InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{vid}"),
+            *share_row(vid),
+        ])
+    # «Пульт» под лупом открывает пульт самого лупа (голос на луп); дорожки бита доступны оттуда
+    desk_id = voice_id or track_id
+    if desk_id:
+        pult = f"mx_lay_{desk_id}"
     else:
         pult = "mx_l_0"
     rows.append([
@@ -196,8 +229,11 @@ def track_menu(t: dict) -> InlineKeyboardMarkup:
         second.append(InlineKeyboardButton(text="➕ Новая дорожка", callback_data=f"mx_lay_{t['id']}"))
     second.append(InlineKeyboardButton(text="🗑 Удалить", callback_data=f"mx_del_{t['id']}"))
     rows.append(second)
+    third = []
     if can_voice(t):
-        rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{t['id']}")])
+        third.append(InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{t['id']}"))
+    third += share_row(t["id"])
+    rows.append(third)
     rows.append([
         InlineKeyboardButton(text="⬅️ К списку", callback_data="mx_l_0"),
         InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
@@ -223,6 +259,31 @@ def beat_desk_menu(t: dict) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def loop_desk_menu(t: dict) -> InlineKeyboardMarkup:
+    """Пульт лупа (и цепочки дорожек на лупе): дорожки и голос ложатся на весь луп ×N."""
+    rows = [[InlineKeyboardButton(text=LAYER_BUTTONS[k], callback_data=f"mx_y_{t['id']}_{k}")]
+            for k in LAYER_KINDS]
+    rows.append([InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{t['id']}")])
+    rows.append([
+        InlineKeyboardButton(text="📋 История", callback_data="mx_l_0"),
+        InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
+    ])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def show_loop_desk(callback: CallbackQuery, track: dict):
+    status = MIXER_STATUS[await mixer_access(callback.from_user.id)]
+    base = loop_recipe(track)
+    n = int(base.get("repeats") or 1)
+    text = (
+        f"🎚 **Пульт** · {track['title']}\n{status}\n\n"
+        f"➕ **Новая дорожка на луп ×{n}**\nДорожка ляжет на весь луп "
+        f"({track['style']} · {track['bpm']} BPM · {track['duration']} с), длина не изменится. "
+        "Считается как обычная генерация.\n🎤 **Голос** тоже ляжет на весь луп."
+    )
+    await show_screen(callback, text, loop_desk_menu(track))
+
+
 async def show_beat_desk(callback: CallbackQuery, track: dict, header: str = None):
     status = MIXER_STATUS[await mixer_access(callback.from_user.id)]
     dur = f"{track['duration']} с" if track.get("duration") else ""
@@ -237,7 +298,8 @@ async def show_beat_desk(callback: CallbackQuery, track: dict, header: str = Non
     await show_screen(callback, text, beat_desk_menu(track))
 
 
-def result_menu_for(track_id: int, can_add_layer: bool, re_effect: bool = False) -> InlineKeyboardMarkup:
+def result_menu_for(track_id: int, can_add_layer: bool, re_effect: bool = False,
+                    loop_based: bool = False) -> InlineKeyboardMarkup:
     rows = []
     if re_effect:
         rows.append([InlineKeyboardButton(text="🔄 Другой эффект", callback_data="mx_ee")])
@@ -246,8 +308,9 @@ def result_menu_for(track_id: int, can_add_layer: bool, re_effect: bool = False)
             InlineKeyboardButton(text="➕ Ещё дорожка", callback_data=f"mx_lay_{track_id}"),
             InlineKeyboardButton(text="🎤 Голос", callback_data=f"mx_v_{track_id}"),
         ])
+    rows.append(share_row(track_id))
     rows.append([
-        InlineKeyboardButton(text="🎚 Пульт", callback_data="mx_l_0"),
+        InlineKeyboardButton(text="🎚 Пульт", callback_data=f"mx_lay_{track_id}" if loop_based else "mx_l_0"),
         InlineKeyboardButton(text="🎛 Меню", callback_data="main_menu"),
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -698,6 +761,52 @@ async def mixer_run_mix(callback: CallbackQuery):
         await callback.message.answer(f"❌ Ошибка микса: {str(e)}", reply_markup=main_menu())
 
 
+# --- 📤 Отправить: чистый трек для пересылки (бесплатно) ---
+
+def share_menu() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎛 Сделать свой трек", url=BOT_URL)],
+        [InlineKeyboardButton(text="🌐 Delta Lab", url=SITE_URL)],
+    ])
+
+
+@router.callback_query(F.data.startswith("mx_s_"))
+async def mixer_share(callback: CallbackQuery):
+    """Отправляет трек «как для пересылки»: имя без суффиксов, обложка, подпись и ссылка на бота."""
+    ids = _parse_ids(callback.data, "mx_s_", 1)
+    track = await get_track(ids[0], callback.from_user.id) if ids else None
+    if not track:
+        await callback.answer("Трек не найден", show_alert=True)
+        return
+    await callback.answer("Готовлю для отправки…")
+    try:
+        path = await ensure_track_file(track)
+        if not path:
+            await callback.message.answer(
+                "⚠️ Файл этого трека удалён, а пересобрать его нельзя. Отправить нечего.",
+                reply_markup=track_menu(track),
+            )
+            return
+        name = clean_title(track["title"])
+        filename = sanitize_filename(name, max_len=60) + ".mp3"
+        thumb = await asyncio.to_thread(cover_thumbnail, COVER_PATH)
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            mp3_path = os.path.join(tmp, filename)
+            await asyncio.to_thread(export_share_mp3, path, mp3_path, name, COVER_PATH)
+            await callback.message.answer_audio(
+                audio=FSInputFile(mp3_path, filename=filename),
+                title=name,
+                duration=track.get("duration"),
+                performer=ARTIST,
+                thumbnail=FSInputFile(thumb) if thumb else None,
+                caption=share_caption(name),
+                parse_mode="HTML",
+                reply_markup=share_menu(),
+            )
+    except Exception as e:
+        await callback.message.answer(f"❌ Не удалось подготовить трек: {str(e)}", reply_markup=main_menu())
+
+
 # --- Новая дорожка ---
 
 @router.callback_query(F.data.startswith("mx_lay_"))
@@ -705,6 +814,10 @@ async def mixer_pick_layer(callback: CallbackQuery):
     """Пульт бита: выбор дорожки (просмотр бесплатный; добавление проверяется при запуске)."""
     ids = _parse_ids(callback.data, "mx_lay_", 1)
     track = await get_track(ids[0], callback.from_user.id) if ids else None
+    if track and is_loop_based(track) and can_layer(track):
+        await show_loop_desk(callback, track)
+        await callback.answer()
+        return
     if not track or not can_layer(track):
         await callback.answer("К этому треку нельзя добавить дорожку", show_alert=True)
         return
@@ -734,6 +847,9 @@ async def mixer_run_layer(callback: CallbackQuery):
     if track["kind"] == "layer":
         base = dict(track["meta"]["base"])
         layers = list(track["meta"]["layers"])
+    elif track["kind"] == "loop":
+        base = loop_recipe(track)
+        layers = []
     else:
         base = {
             "style": track["style"], "bpm": track["bpm"], "duration": track["duration"],
@@ -769,7 +885,7 @@ async def mixer_run_layer(callback: CallbackQuery):
                 title, base["style"], base["bpm"], duration=base["duration"], note=f"➕ Дорожки: {names}"
             ),
             parse_mode="Markdown",
-            reply_markup=result_menu_for(new_id, can_add_layer=True),
+            reply_markup=result_menu_for(new_id, can_add_layer=True, loop_based=base.get("kind") == "loop"),
         )
         await _last_track_notice(callback, remaining)
     except Exception as e:
@@ -855,11 +971,19 @@ async def mixer_voice_start(callback: CallbackQuery):
     if await _gate_paid(callback) is None:
         return
     VOICE_PENDING[uid] = (track["id"], time.time() + VOICE_TTL)
+    if track["kind"] == "loop":
+        n = int((track.get("meta") or {}).get("repeats") or 1)
+        length_note = (
+            f"Луп ×{n} ({track['duration']} с) сохранит свою длину; "
+            "если запись длиннее, добавятся целые круги лупа."
+        )
+    else:
+        length_note = "Если запись длиннее бита, бит продлится на длину записи + 1 такт."
     await callback.message.answer(
         f"🎤 **Голос поверх бита**\n{track['title']} · {track['style']} · {track['bpm']} BPM\n\n"
         f"Запиши в этом чате голосовое сообщение (или пришли аудиофайл) до {MAX_VOICE_SEC} сек.\n"
         "Голос начнётся с первого такта, бит чуть притихнет под ним. "
-        "Если запись длиннее бита, бит продлится на длину записи + 1 такт.\n"
+        f"{length_note}\n"
         "Считается как обычная генерация. Ждать буду 10 минут.",
         reply_markup=_voice_cancel_menu(),
         parse_mode="Markdown",
